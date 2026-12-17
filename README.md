@@ -35,7 +35,7 @@ PixAI tags still images and representative frames from videos and animations. WD
 
 The frame budget grows with clip length up to three minutes, reaching **12 PixAI frames and 36 WD frames**. A 99% similarity check compares small regions to preserve local changes. A static clip may need only one prediction.
 
-For longer videos, FrameTag spreads candidate timestamps across the full timeline, seeks to nearby keyframes and decodes forward. Short clips, animations and files without reliable duration or seeking use sequential decoding.
+For longer videos, FrameTag spreads candidate timestamps across the full timeline, seeks to nearby keyframes and decodes forward. Short clips and animations are decoded sequentially. If seeking fails, FrameTag restarts from the beginning. It skips isolated damaged frames, reports them on `stderr` and returns an error if no frames can be decoded.
 
 ### Supported formats
 
@@ -73,6 +73,8 @@ To [build the binary](#building-the-binary), you also need the following.
 
 [Download FrameTag for macOS (Apple silicon)](https://github.com/chrisquices/cli-frametag/releases/latest/download/frametag)
 
+After downloading, run `chmod +x frametag` in the download folder. The executable is ad hoc signed and has no Apple notarization. If macOS blocks a trusted download, use **System Settings → Privacy & Security → Open Anyway**.
+
 ---
 
 ## Usage
@@ -100,13 +102,12 @@ Open a terminal in `dist/` or wherever you copied `frametag`. Pass one or more l
 | `--categories LIST` | Include only the listed categories, separated by commas. Defaults to all six. |
 | `--grouped` | Group tags by category. The default JSON is flat. |
 | `--help` | Show usage and exit. |
-| `--version` | Print the installed version and exit. |
 
 Categories follow PixAI's order of `general`, `character`, `copyright`, `style`, `meta`, and `rating`. The `style` category contains artist names. Both models use `rating:g` (general), `rating:s` (sensitive), `rating:q` (questionable), and `rating:e` (explicit).
 
 ### Device
 
-Each worker processes one image or frame at a time and reuses its model session. With `--parallel 2`, two workers can tag consecutive images or distinct frames from the same video. FrameTag scans each video once and keeps results in input order.
+Each worker processes one image or frame at a time and reuses its model session. FrameTag decodes the next image while the current one is being tagged, even with one worker. With `--parallel 2`, two workers can tag consecutive images or distinct frames from the same video. Results stay in input order.
 
 Two workers use more memory. Speed depends on available CPU and GPU capacity. A single still image uses one worker either way.
 
@@ -147,7 +148,7 @@ With `--categories general,character --grouped`, only those two categories appea
 
 ### Multiple files and folders
 
-Multiple paths or a folder produce JSON Lines, one object per file. FrameTag processes folders in sorted path order, skipping unrelated extensions and symbolic links. A folder with one matching file still returns its path.
+Multiple paths or a folder produce JSON Lines, one object per file. FrameTag sorts folder contents naturally, so `IMG_9.jpg` comes before `IMG_10.jpg`. It skips unsupported extensions, symbolic links and macOS metadata files beginning with `._`. A folder with one matching file still returns its path.
 
 ```jsonl
 {"file":"first.jpg","tags":{"outdoors":0.98,"sunset":0.87}}
@@ -161,7 +162,7 @@ FrameTag continues after file errors and exits with `1` if any file failed. A su
 
 ## Updating
 
-Replace `frametag` with the newer executable. Both models and their vocabularies update together. Saved JSON files remain unchanged.
+GitHub Actions updates the [same download](https://github.com/chrisquices/cli-frametag/releases/latest/download/frametag) after a push to `main` passes the build and tests. Replace your copy of `frametag` to update both models and their vocabularies.
 
 ---
 
@@ -179,3 +180,9 @@ python3.12 -m venv .build/venv
 The fetch script downloads only the FP16 weights. Keep the supplied vocabularies in `src/models/pixai-tagger-v1.0/tags.json` and `src/models/wd-eva02-large-tagger-v3/selected_tags.csv`.
 
 The build checks the model files and vocabularies against `src/models/models.sha256`, embeds them, and statically links FFmpeg and ONNX Runtime. It verifies the ad hoc signature before writing `dist/frametag`.
+
+### Tests
+
+Run `python3 tests/test_frametag.py` to check the CLI and frame selection without model weights.
+
+After building, run `.build/venv/bin/python tests/test_video.py` to test video decoding and both embedded models. The tests generate temporary media using `ffmpeg` with `libx264`, `ffprobe` and `img2webp` (`brew install ffmpeg webp`).

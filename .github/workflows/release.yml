@@ -1,0 +1,65 @@
+name: Build and publish FrameTag
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Let an in-progress upload finish before the next build replaces it.
+concurrency:
+  group: frametag-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Test CLI and frame selection
+        run: python tests/test_frametag.py
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: src/models/*/fp16
+          key: models-${{ hashFiles('src/models/models.sha256', 'tools/fetch_fp16.py') }}
+
+      - name: Cache native libraries
+        uses: actions/cache@v6
+        with:
+          path: |
+            .build/onnxruntime
+            .build/ffmpeg-*-dav1d-*
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build.py', 'tools/ffmpeg.py', 'tools/requirements.txt') }}
+
+      - name: Install build and test tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          command -v pkg-config || brew install pkg-config
+          command -v ffmpeg || brew install ffmpeg
+          command -v img2webp || brew install webp
+          python -m venv .build/venv
+          .build/venv/bin/python -m pip install -r tools/requirements.txt
+
+      - name: Build the standalone executable
+        run: |
+          .build/venv/bin/python tools/fetch_fp16.py
+          .build/venv/bin/python tools/build.py
+
+      - name: Test video decoding and both embedded models
+        run: .build/venv/bin/python tests/test_video.py
+
+      - name: Update the FrameTag download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/release.sh
