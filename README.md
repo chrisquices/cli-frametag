@@ -84,9 +84,9 @@ Open a terminal in `dist/` or wherever you copied `frametag`. Pass one or more l
 ./frametag animation.gif --threshold 70
 ./frametag image.jpg --categories general,character,copyright
 ./frametag image.jpg --categories character,rating --grouped
-./frametag "my video.mp4" > tags.json
+./frametag "my video.mp4" --parallel 2 > tags.json
 ./frametag first.jpg second.png clip.mp4 > tags.jsonl
-./frametag ./photos --recursive > photos.jsonl
+./frametag ./photos --recursive --parallel 2 > photos.jsonl
 ```
 
 ### Parameters
@@ -95,6 +95,7 @@ Open a terminal in `dist/` or wherever you copied `frametag`. Pass one or more l
 | --- | --- |
 | `PATH ...` | Files or folders in the order you want to process them. Quote paths containing spaces. |
 | `--recursive` | Include subfolders. The default scans only the top level. |
+| `--parallel N` | Run 1 or 2 independent inference workers. Defaults to 1. |
 | `--threshold N` | Minimum confidence as a whole percentage from 0 to 100. Defaults to 50. WD uses the higher of 80 and this value. |
 | `--categories LIST` | Include only the listed categories, separated by commas. Defaults to all six. |
 | `--grouped` | Group tags by category. The default JSON is flat. |
@@ -105,7 +106,9 @@ Categories follow PixAI's order of `general`, `character`, `copyright`, `style`,
 
 ### Device
 
-FrameTag processes one image or video frame at a time. Consecutive images reuse the loaded PixAI model.
+Each worker processes one image or frame at a time and reuses its model session. With `--parallel 2`, two workers can tag consecutive images or distinct frames from the same video. FrameTag scans each video once and keeps results in input order.
+
+Two workers use more memory. Speed depends on available CPU and GPU capacity. A single still image uses one worker either way.
 
 FrameTag uses Metal when available. To run on the CPU alone, set `FRAMETAG_DEVICE` for that command.
 

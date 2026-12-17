@@ -61,11 +61,47 @@ class FrameTagTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.invoke('--categories', invalid, status=2)
 
-    def run_files(self, *args, status=0):
-        result = subprocess.run([self.cli, *args], text=True, capture_output=True,
-                                env={**os.environ, 'FRAMETAG_DEVICE': 'cpu'})
+    def run_files(self, *args, status=0, overlap=False):
+        env = {**os.environ, 'FRAMETAG_DEVICE': 'cpu'}
+        if overlap:
+            env['FRAMETAG_TEST_OVERLAP'] = '1'
+        result = subprocess.run([self.cli, *args], text=True, capture_output=True, env=env, timeout=15)
         self.assertEqual(result.returncode, status, result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()], result.stderr
+
+    def test_parallel_options(self):
+        for flags in [(), ('0',), ('3',), ('auto',), ('2.0',), ('1', '--parallel', '2')]:
+            with self.subTest(flags=flags):
+                rows, error = self.run_files(self.video, '--parallel', *flags, status=2)
+                self.assertEqual(rows, [])
+                self.assertIn('--parallel', error)
+        default, _ = self.run_files(self.video)
+        self.assertEqual(self.run_files('--parallel', '1', self.video)[0], default)
+        self.assertEqual(self.run_files('--parallel', '2', self.video)[0], default)
+
+    def test_parallel_sessions_overlap_and_preserve_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sky, water, video = (Path(folder) / f for f in ('sky.jpg', 'water.png', 'paired.mp4'))
+            for path in (sky, water, video):
+                path.touch()
+            args = (sky, water, water, sky, video, sky, water, '--grouped', '--categories', 'general')
+            expected, _ = self.run_files(*args)
+            rows, log = self.run_files(*args, '--parallel', '2', overlap=True)
+            self.assertEqual(rows, expected)
+            self.assertEqual(rows[4]['tags']['general']['pool'], 0.96875)
+            self.assertEqual(log.count('Scanning '), 1)
+
+    def test_parallel_errors_are_isolated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / f for f in ('sky.jpg', 'bad-inference.jpg', 'water.jpg',
+                                                'corrupt.jpg', 'sky.jpg', 'bad-frame.mp4', 'water.png')]
+            for path in paths:
+                path.touch()
+            expected, _ = self.run_files(*paths, status=1)
+            rows, _ = self.run_files('--parallel', '2', *paths, status=1)
+            self.assertEqual(rows, expected)
+            self.assertIn('0.250000s', rows[5]['error'])
+            self.assertEqual(rows[-1]['tags'], {'water': 1})
 
     def test_multiple_files_preserve_order_and_separate_scores(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -6,9 +6,12 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -32,6 +35,7 @@ struct Options {
     std::vector<fs::path> paths;
     bool recursive=false;
     int threshold=50;
+    size_t parallel=1;
     Categories categories;
     bool grouped=false;
     bool gpu=false;
@@ -70,7 +74,7 @@ int integer(std::string_view text, const char* error) {
 
 Options parse(int argc, char** argv) {
     Options args;
-    bool positional=false, setThreshold=false;
+    bool positional=false, setThreshold=false, setParallel=false;
     for (int i=1; i<argc; ++i) {
         std::string_view arg=argv[i];
         if (!positional && arg=="--") { positional=true; continue; }
@@ -79,6 +83,12 @@ Options parse(int argc, char** argv) {
             setThreshold=true;
             args.threshold=integer(argv[i],"--threshold needs a whole percentage from 0 to 100.");
             if (args.threshold<0 || args.threshold>100) throw std::invalid_argument("--threshold must be between 0 and 100.");
+        } else if (!positional && arg=="--parallel") {
+            if (setParallel || ++i==argc) throw std::invalid_argument("Supply --parallel once, followed by 1 or 2.");
+            setParallel=true;
+            const auto value=std::string_view(argv[i]);
+            if (value!="1" && value!="2") throw std::invalid_argument("--parallel must be 1 or 2.");
+            args.parallel=value=="2" ? 2 : 1;
         } else if (!positional && arg=="--recursive") {
             args.recursive=true;
         } else if (!positional && arg=="--categories") {
@@ -206,36 +216,43 @@ double elapsed(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now()-start).count();
 }
 
+std::optional<Image> openImage(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path,ec))
+        throw std::runtime_error(ec?ec.message():"Expected a regular file.");
+    if (access(path.c_str(),R_OK)!=0)
+        throw std::runtime_error("Cannot read this file. Check its permissions.");
+
+    auto start=Clock::now();
+    auto image=readImage(path);
+    if (image) std::cerr << "Image • decode " << elapsed(start) << "s\n";
+    return image;
+}
+
 class Tagger {
     const Options& args;
-    std::optional<Session> session;
+    std::array<std::optional<Session>,2> sessions;
     const bool tty=isatty(STDERR_FILENO);
 
-    std::vector<float> predict(const Model& model, const Image& image, size_t done, size_t total,
-                               std::optional<double> timestamp=std::nullopt) {
-        if (tty) std::cerr << "\033[2K";
-        std::cerr << done*100/total << "% [" << done+1 << "/" << total << "] "
-                  << model.name << " at " << args.minimum(model) << "%";
-        if (timestamp) std::cerr << " • " << *timestamp << "s";
-        std::cerr << (args.gpu?" • Metal + CPU":" • CPU") << " …" << (tty?"\r":"\n");
+    struct TimedPrediction {
+        Prediction result;
+        double setup, seconds;
+    };
+
+    TimedPrediction predict(size_t slot, const Model& model, const Image& image, std::optional<double> timestamp) {
+        auto& session=sessions[slot];
         try {
             auto start=Clock::now();
             if (!session || session->model.family!=model.family) session.emplace(model,args.gpu);
             auto setup=elapsed(start);
             auto result=session->predict(image);
-            if (tty) std::cerr << "\033[2K";
-            std::cerr << (done+1)*100/total << "% [" << done+1 << "/" << total << "] "
-                      << model.name << " • " << elapsed(start)
-                      << "s (setup " << setup << "s, inference " << result.inferenceSeconds << "s)";
-            if (result.inferenceSeconds>0) std::cerr << " • " << 1/result.inferenceSeconds << " frames/s";
-            if (args.gpu) std::cerr << " • Metal " << result.dispatches << " projections, " << result.gpuSeconds << "s";
-            std::cerr << '\n';
-            return std::move(result.scores);
+            return {std::move(result),setup,elapsed(start)};
         } catch (const std::exception& e) {
             session.reset();
             auto at=timestamp ? " at "+std::to_string(*timestamp)+"s" : "";
             const char* cause=dynamic_cast<const std::bad_alloc*>(&e)
-                ? "Insufficient memory for one frame. Close other apps and retry." : e.what();
+                ? (args.parallel>1 ? "Insufficient memory for parallel inference. Retry with --parallel 1."
+                                   : "Insufficient memory for one frame. Close other apps and retry.") : e.what();
             throw std::runtime_error(std::string(model.name)+(args.gpu?" (Metal + CPU)":" (CPU)")+
                                      " failed"+at+": "+cause);
         }
@@ -244,44 +261,75 @@ class Tagger {
 public:
     explicit Tagger(const Options& args) : args(args) {}
 
-    Tags file(const fs::path& path, size_t index, size_t count) {
-        std::error_code ec;
-        if (!fs::is_regular_file(path,ec))
-            throw std::runtime_error(ec?ec.message():"Expected a regular file.");
-        if (access(path.c_str(),R_OK)!=0)
-            throw std::runtime_error("Cannot read this file. Check its permissions.");
+    struct Job {
+        const Model& model;
+        size_t index, total, slot;
+        std::future<TimedPrediction> task;
+    };
+    using Jobs=std::queue<Job>;
 
-        Tags tags;
-        auto start=Clock::now();
-        if (auto image=readImage(path)) {
-            std::cerr << "Image • decode " << elapsed(start) << "s\n";
-            merge(pixai,predict(pixai,*image,index,count),args,tags);
-            return tags;
-        }
+    // Each queue owns its futures. Unwinding a failed video waits for its
+    // other frame before the next file can reuse either session.
+    void submit(Jobs& pending, const Model& model, Image image, size_t index, size_t total,
+                std::optional<double> timestamp=std::nullopt) {
+        if (pending.size()>=args.parallel) throw std::logic_error("No free inference worker.");
+        const auto slot=pending.empty() ? 0 : (pending.back().slot+1)%args.parallel;
+        if (tty) std::cerr << "\033[2K";
+        if (args.parallel==1) std::cerr << index*100/total << "% ";
+        else std::cerr << "Worker " << slot+1 << " ";
+        std::cerr << "[" << index+1 << "/" << total << "] " << model.name << " at " << args.minimum(model) << "%";
+        if (timestamp) std::cerr << " • " << *timestamp << "s";
+        std::cerr << (args.gpu?" • Metal + CPU":" • CPU") << " …" << (tty?"\r":"\n");
+        auto policy=args.parallel==1 ? std::launch::deferred : std::launch::async;
+        auto task=std::async(policy,&Tagger::predict,this,slot,std::cref(model),std::move(image),timestamp);
+        pending.push({model,index,total,slot,std::move(task)});
+    }
 
+    std::vector<float> finish(Jobs& pending) {
+        auto job=std::move(pending.front());
+        pending.pop();
+        auto [result,setup,seconds]=job.task.get();
+        if (tty) std::cerr << "\033[2K";
+        std::cerr << (job.index+1)*100/job.total << "% [" << job.index+1 << "/" << job.total << "] "
+                  << job.model.name << " • " << seconds
+                  << "s (setup " << setup << "s, inference " << result.inferenceSeconds << "s)";
+        if (result.inferenceSeconds>0) std::cerr << " • " << 1/result.inferenceSeconds << " frames/s";
+        if (args.gpu) std::cerr << " • Metal " << result.dispatches << " projections, " << result.gpuSeconds << "s";
+        std::cerr << '\n';
+        return std::move(result.scores);
+    }
+
+    Tags video(const fs::path& path) {
+        auto begin=Clock::now();
         std::cerr << "0% Scanning " << path.string() << " for distinct frames …\n";
         auto clip=readVideo(path,pixai.size);
         std::cerr << "Video " << clip.duration << "s • " << clip.decoded << " decoded, "
                   << clip.seeks << " seeks, " << clip.probes << " sampled • " << clip.primary.size()
-                  << " PixAI, " << clip.secondary.size() << " WD • decode " << elapsed(start) << "s\n";
+                  << " PixAI, " << clip.secondary.size() << " WD • decode " << elapsed(begin) << "s\n";
+        Tags tags;
         const auto total=clip.primary.size()+clip.secondary.size();
-        size_t done=0;
+        size_t index=0;
         auto tag=[&](const Model& model, std::vector<Frame>& frames) {
             if (frames.empty()) return;
             std::vector<float> scores;
-            for (const auto& frame:frames) {
-                auto values=predict(model,frame.image,done,total,frame.seconds);
+            Jobs pending;
+            auto collect=[&] {
+                auto values=finish(pending);
                 if (scores.empty()) scores=std::move(values);
                 else for (size_t i=0; i<scores.size(); ++i) scores[i]=std::max(scores[i],values[i]);
-                ++done;
+            };
+            for (auto& frame:frames) {
+                submit(pending,model,std::move(frame.image),index++,total,frame.seconds);
+                if (pending.size()==args.parallel) collect();
             }
+            while (!pending.empty()) collect();
             merge(model,scores,args,tags);
-            frames.clear();
         };
         tag(pixai,clip.primary);
         if (!clip.secondary.empty()) {
             tag(wd,clip.secondary);
-            session.reset();  // The next file always starts with PixAI.
+            for (auto& session:sessions)
+                if (session && session->model.family==Family::WD) session.reset();
         }
         return tags;
     }
@@ -297,6 +345,7 @@ int run(int argc,char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--help") {
         std::cout << "Usage: " << program << " [OPTIONS] FILE_OR_DIRECTORY ...\n"
                   << "  --recursive   Include subdirectories. Default: top level only.\n"
+                  << "  --parallel N  Inference workers for images or video frames (1 or 2, default 1).\n"
                   << "  --threshold   Minimum confidence in percent (integer, 0–100, default 50).\n"
                   << "  --categories  Comma-separated categories, e.g. general,character. Default: all.\n"
                   << "                Available:";
@@ -327,20 +376,11 @@ int run(int argc,char** argv) {
     std::cerr << std::fixed << std::setprecision(3);
     Tagger tagger(args);
     size_t failed=0;
-    for (size_t i=0; i<inputs.size(); ++i) {
-        auto& input=inputs[i];
-        Tags tags;
-        if (input.error.empty()) {
-            try {
-                tags=tagger.file(input.path,i,inputs.size());
-            } catch (const std::exception& e) {
-                input.error=e.what();
-            }
-        }
+    auto emit=[&](const Input& input, const Tags& tags) {
         if (!input.error.empty()) {
             ++failed;
             std::cerr << "frametag: " << input.path.string() << ": " << input.error << '\n';
-            if (!jsonl) continue;
+            if (!jsonl) return;
         } else {
             std::cerr << input.path.string() << " • " << tags.size() << " tags\n";
         }
@@ -357,7 +397,49 @@ int run(int argc,char** argv) {
         }
         std::cout << "}\n" << std::flush;
         if (!std::cout) throw std::runtime_error("Failed to write JSON to stdout. Check the output destination.");
+    };
+    Tagger::Jobs images;
+    auto finishImage=[&] {
+        auto& input=inputs[images.front().index];
+        Tags tags;
+        try {
+            merge(pixai,tagger.finish(images),args,tags);
+        } catch (const std::exception& e) {
+            input.error=e.what();
+        }
+        emit(input,tags);
+    };
+    for (size_t i=0; i<inputs.size(); ++i) {
+        auto& input=inputs[i];
+        bool submitted=false;
+        if (input.error.empty()) {
+            try {
+                if (auto image=openImage(input.path)) {
+                    tagger.submit(images,pixai,std::move(*image),i,inputs.size());
+                    submitted=true;
+                }
+            } catch (const std::exception& e) {
+                input.error=e.what();
+            }
+        }
+        if (submitted) {
+            if (images.size()==args.parallel) finishImage();
+            continue;
+        }
+        // Videos use the same workers for their selected frames. Flush earlier
+        // images before switching models or reporting an input error.
+        while (!images.empty()) finishImage();
+        Tags tags;
+        if (input.error.empty()) {
+            try {
+                tags=tagger.video(input.path);
+            } catch (const std::exception& e) {
+                input.error=e.what();
+            }
+        }
+        emit(input,tags);
     }
+    while (!images.empty()) finishImage();
     double seconds=elapsed(start);
     const auto succeeded=inputs.size()-failed;
     std::cerr << succeeded << "/" << inputs.size() << " files • " << seconds << "s • "

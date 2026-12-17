@@ -1,6 +1,10 @@
 // Stand in for media decoding, embedded resources and inference. The production
 // CLI still parses options, applies both thresholds, merges scores and writes JSON.
 #include "inference.hpp"
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 
 namespace frametag {
@@ -14,13 +18,15 @@ std::optional<Image> readImage(const std::filesystem::path& file) {
     return Image{1,1,{static_cast<uint8_t>(marker),0,0,255}};
 }
 
-Video readVideo(const std::filesystem::path&, size_t) {
+Video readVideo(const std::filesystem::path& file, size_t) {
     Video clip;
     clip.primary.push_back({{1,1,{3,0,0,255}},0.25});
     clip.primary.push_back({{1,1,{4,0,0,255}},0.75});
     clip.secondary.push_back({{1,1,{5,0,0,255}},1.25});
+    if (file.stem()=="paired") clip.secondary.push_back({{1,1,{6,0,0,255}},1.75});
+    if (file.stem()=="bad-frame") clip.primary[0].image.pixels[0]=255;
     clip.duration = 2;
-    clip.probes = 3;
+    clip.probes = clip.primary.size()+clip.secondary.size();
     return clip;
 }
 
@@ -45,7 +51,32 @@ struct Session::Impl {};
 Session::Session(const Model& model, bool) : model(model) {}
 Session::~Session() = default;
 
+// The first prediction cannot complete until a different session enters the
+// same model. A timeout turns a scheduling regression into a test failure.
+static void requireOverlap(const Session& session) {
+    static std::mutex mutex;
+    static std::condition_variable ready;
+    static const Session* waiting=nullptr;
+    static unsigned pairs=0;
+    std::unique_lock lock(mutex);
+    if (waiting) {
+        if (waiting==&session || waiting->model.family!=session.model.family)
+            throw std::runtime_error("Expected independent sessions for the same model");
+        waiting=nullptr;
+        ++pairs;
+        ready.notify_one();
+    } else {
+        waiting=&session;
+        auto before=pairs;
+        if (!ready.wait_for(lock,std::chrono::seconds(3),[&] { return pairs!=before; })) {
+            waiting=nullptr;
+            throw std::runtime_error("Predictions did not overlap");
+        }
+    }
+}
+
 Prediction Session::predict(const Image& image) {
+    if (std::getenv("FRAMETAG_TEST_OVERLAP")) requireOverlap(*this);
     Prediction result{};
     const auto marker=image.pixels.at(0);
     if (marker==255) throw std::runtime_error("Invalid image tensor");
@@ -55,6 +86,8 @@ Prediction Session::predict(const Image& image) {
         result.scores={0.5f,0.25f,0.625f,0,0.5625f,0,0};
     else if (model.family==Family::WD && marker==5)
         result.scores={0.8125f,0.9375f,0.8f,0.79f};
+    else if (model.family==Family::WD && marker==6)
+        result.scores={0.75f,0.875f,0.96875f,0.25f};
     else if (model.family==Family::PixAI && (marker==1 || marker==2))
         result.scores={marker==1 ? 1.f : 0.f,marker==2 ? 1.f : 0.f,0,0,0,0,0};
     else throw std::runtime_error("Frame sent to the wrong model");
