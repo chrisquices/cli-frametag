@@ -6,10 +6,6 @@
 
 namespace frametag {
 namespace {
-constexpr size_t maxPrimary=12;
-constexpr size_t secondaryRatio=3;
-constexpr double fullBudgetSeconds=180;
-constexpr size_t maxSamples=maxPrimary*(1+secondaryRatio);
 constexpr int maxChannelDelta=16;
 }
 

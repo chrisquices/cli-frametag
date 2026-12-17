@@ -35,7 +35,7 @@ struct Frame {
 struct Video {
     std::vector<Frame> primary, secondary;
     double duration = 0;
-    size_t probes = 0;
+    size_t probes = 0, decoded = 0, seeks = 0;
 };
 
 std::optional<Image> readImage(const std::filesystem::path& file);

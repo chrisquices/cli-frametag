@@ -1,6 +1,6 @@
 #pragma once
 #include "media.hpp"
-#include <functional>
+#include <memory>
 
 namespace frametag {
 enum class Family { PixAI, WD };
@@ -20,11 +20,19 @@ inline constexpr Model wd{Family::WD, "wd", "wd_tags", "input", "output", 448, 1
 
 struct Prediction {
     std::vector<float> scores;
-    double setupSeconds, inferenceSeconds;
+    double inferenceSeconds;
     int dispatches;
     double gpuSeconds;
 };
 
-Prediction predict(const Model& model, std::span<const Frame> frames, bool gpu,
-                   const std::function<void(size_t)>& onFrame);
+class Session {
+public:
+    Session(const Model& model, bool gpu);
+    ~Session();
+    Prediction predict(const Image& image);
+    const Model& model;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
 }

@@ -6,14 +6,21 @@
 namespace frametag {
 bool hasGPU() { return false; }
 uint64_t peakBytes() { return 0; }
-std::optional<Image> readImage(const std::filesystem::path&) { return std::nullopt; }
+
+std::optional<Image> readImage(const std::filesystem::path& file) {
+    if (file.extension()==".mp4") return std::nullopt;
+    if (file.stem()=="corrupt") throw std::runtime_error("Incomplete image data");
+    auto marker=file.stem()=="bad-inference" ? 255 : file.stem()=="sky" ? 1 : 2;
+    return Image{1,1,{static_cast<uint8_t>(marker),0,0,255}};
+}
 
 Video readVideo(const std::filesystem::path&, size_t) {
     Video clip;
-    clip.primary.push_back({{}, 0.25});
-    clip.secondary.push_back({{}, 1.25});
+    clip.primary.push_back({{1,1,{3,0,0,255}},0.25});
+    clip.primary.push_back({{1,1,{4,0,0,255}},0.75});
+    clip.secondary.push_back({{1,1,{5,0,0,255}},1.25});
     clip.duration = 2;
-    clip.probes = 2;
+    clip.probes = 3;
     return clip;
 }
 
@@ -34,16 +41,23 @@ Resource::Resource(std::string_view name) {
 
 Resource::~Resource() = default;
 
-Prediction predict(const Model& model, std::span<const Frame> frames, bool,
-                   const std::function<void(size_t)>& onFrame) {
-    onFrame(0);
+struct Session::Impl {};
+Session::Session(const Model& model, bool) : model(model) {}
+Session::~Session() = default;
+
+Prediction Session::predict(const Image& image) {
     Prediction result{};
-    if (model.family == Family::PixAI && frames.front().seconds == 0.25)
-        result.scores = {0.75f, 0.875f, 0.625f, 0.5f, 0.5625f, 0.49f, 0.75f};
-    else if (model.family == Family::WD && frames.front().seconds == 1.25)
-        result.scores = {0.8125f, 0.9375f, 0.8f, 0.79f};
-    else
-        throw std::runtime_error("Frame sent to the wrong model");
+    const auto marker=image.pixels.at(0);
+    if (marker==255) throw std::runtime_error("Invalid image tensor");
+    if (model.family==Family::PixAI && marker==3)
+        result.scores={0.75f,0.875f,0,0.5f,0,0.49f,0.75f};
+    else if (model.family==Family::PixAI && marker==4)
+        result.scores={0.5f,0.25f,0.625f,0,0.5625f,0,0};
+    else if (model.family==Family::WD && marker==5)
+        result.scores={0.8125f,0.9375f,0.8f,0.79f};
+    else if (model.family==Family::PixAI && (marker==1 || marker==2))
+        result.scores={marker==1 ? 1.f : 0.f,marker==2 ? 1.f : 0.f,0,0,0,0,0};
+    else throw std::runtime_error("Frame sent to the wrong model");
     return result;
 }
 }

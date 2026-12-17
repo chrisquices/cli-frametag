@@ -5,6 +5,10 @@
 namespace frametag {
 class Sampler {
 public:
+    static constexpr double fullBudgetSeconds=180;
+    static constexpr size_t maxPrimary=12, secondaryRatio=3;
+    static constexpr size_t maxSamples=maxPrimary*(1+secondaryRatio);
+
     void consider(Frame frame);
     Video finish(double duration);
 private:

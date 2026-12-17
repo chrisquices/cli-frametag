@@ -103,6 +103,9 @@ def prepare(source, graph_path, weights_path, name, half):
     graph.initializer.extend(remaining)
     external_data_helper.load_external_data_for_model(model, str(source.parent))
     if name == 'pixai':
+        # Let ONNX Runtime infer intermediate shapes for the rewritten graph.
+        # The exported input and output stay fixed at a single image.
+        graph.ClearField('value_info')
         pixai_attention(model, half)
     onnx.checker.check_model(model)
     onnx.save(model, graph_path)

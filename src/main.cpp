@@ -3,6 +3,7 @@
 #include <array>
 #include <bitset>
 #include <charconv>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <iomanip>
@@ -15,6 +16,7 @@
 
 namespace {
 using namespace frametag;
+namespace fs=std::filesystem;
 using Clock=std::chrono::steady_clock;
 constexpr std::array<std::string_view,6> categoryNames{
     "general","character","copyright","style","meta","rating"
@@ -27,11 +29,16 @@ struct Match {
 using Tags=std::unordered_map<std::string,Match>;
 
 struct Options {
-    std::filesystem::path path;
+    std::vector<fs::path> paths;
+    bool recursive=false;
     int threshold=50;
     Categories categories;
     bool grouped=false;
     bool gpu=false;
+
+    int minimum(const Model& model) const {
+        return model.family==Family::WD ? std::max(threshold,80) : threshold;
+    }
 };
 
 size_t categoryIndex(std::string_view name) {
@@ -72,6 +79,8 @@ Options parse(int argc, char** argv) {
             setThreshold=true;
             args.threshold=integer(argv[i],"--threshold needs a whole percentage from 0 to 100.");
             if (args.threshold<0 || args.threshold>100) throw std::invalid_argument("--threshold must be between 0 and 100.");
+        } else if (!positional && arg=="--recursive") {
+            args.recursive=true;
         } else if (!positional && arg=="--categories") {
             if (args.categories.any() || ++i==argc || std::string_view(argv[i]).starts_with("-"))
                 throw std::invalid_argument("Supply --categories once, followed by a list such as general,character.");
@@ -81,11 +90,11 @@ Options parse(int argc, char** argv) {
         } else if (!positional && arg.starts_with("-")) {
             throw std::invalid_argument("Unknown option "+std::string(arg)+". Use --help to list options.");
         } else {
-            if (!args.path.empty() || arg.empty()) throw std::invalid_argument("Provide exactly one image or video path.");
-            args.path=arg;
+            if (arg.empty()) throw std::invalid_argument("File and directory paths cannot be empty.");
+            args.paths.emplace_back(arg);
         }
     }
-    if (args.path.empty()) throw std::invalid_argument("Missing image or video path. Run with --help for usage.");
+    if (args.paths.empty()) throw std::invalid_argument("Provide at least one file or directory. Run with --help for usage.");
     if (args.categories.none()) args.categories.set();
     if (const char* device=std::getenv("FRAMETAG_DEVICE")) {
         if (std::string_view(device)=="gpu") args.gpu=true;
@@ -96,11 +105,10 @@ Options parse(int argc, char** argv) {
     return args;
 }
 
-size_t merge(const Model& model, const std::vector<float>& scores, float threshold,
-             Categories categories, Tags& tags) {
+void merge(const Model& model, const std::vector<float>& scores, const Options& args, Tags& tags) {
     Resource table(model.vocabulary);
     std::string_view rows(reinterpret_cast<const char*>(table.bytes.data()),table.bytes.size());
-    size_t kept=0;
+    const float threshold=args.minimum(model)/100.f;
     for (auto value:scores) {
         auto pos=rows.find('\n');
         if (pos==rows.npos) throw std::runtime_error("Truncated tag vocabulary. Rebuild with matching metadata.");
@@ -111,14 +119,54 @@ size_t merge(const Model& model, const std::vector<float>& scores, float thresho
         auto category=categoryIndex(row.substr(0,tab));
         if (tab==row.npos || category==categoryNames.size() || tab+1==row.size())
             throw std::runtime_error("Invalid tag vocabulary. Rebuild with matching category metadata.");
-        if (!categories[category]) continue;
+        if (!args.categories[category]) continue;
         auto name=row.substr(tab+1);
         auto [it,added]=tags.try_emplace(std::string(name),Match{value,category});
         if (!added) it->second.score=std::max(it->second.score,value);
-        ++kept;
     }
     if (!rows.empty()) throw std::runtime_error("Too many tags for this model. Check vocabulary version.");
-    return kept;
+}
+
+struct Input {
+    fs::path path;
+    std::string error;
+};
+
+bool mediaFile(const fs::path& path) {
+    static constexpr std::string_view extensions[]={
+        ".jpg",".jpeg",".jpe",".jfif",".png",".webp",".heic",".heif",".avif",".tif",".tiff",".bmp",
+        ".gif",".apng",".mp4",".mov",".m4v",".mkv",".webm",".avi",".ts",".m2ts",".mts",".mpeg",".mpg",
+        ".ogv",".flv",".wmv",".3gp"
+    };
+    auto ext=path.extension().string();
+    for (auto& c:ext) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return std::find(std::begin(extensions),std::end(extensions),ext)!=std::end(extensions);
+}
+
+void collect(const fs::path& dir, bool recursive, std::vector<Input>& inputs) {
+    std::error_code ec;
+    fs::directory_iterator it(dir,ec), end;
+    for (; !ec && it!=end; it.increment(ec)) {
+        const auto& path=it->path();
+        std::error_code error;
+        const auto status=it->symlink_status(error);
+        if (error) inputs.push_back({path,error.message()});
+        else if (recursive && fs::is_directory(status)) collect(path,true,inputs);
+        else if (fs::is_regular_file(status) && mediaFile(path)) inputs.push_back({path,{}});
+    }
+    if (ec) inputs.push_back({dir,"Cannot list directory: "+ec.message()});
+}
+
+// Filenames and decoder errors can contain quotes and control characters.
+void writeString(std::string_view value) {
+    constexpr char hex[]="0123456789abcdef";
+    std::cout << '"';
+    for (unsigned char c:value) {
+        if (c=='"' || c=='\\') std::cout << '\\' << c;
+        else if (c<32) std::cout << "\\u00" << hex[c/16] << hex[c%16];
+        else std::cout << c;
+    }
+    std::cout << '"';
 }
 
 void printTags(const Tags& tags, const Options& args) {
@@ -137,7 +185,7 @@ void printTags(const Tags& tags, const Options& args) {
         }
         std::cout << '}';
     };
-    std::cout << "{\"tags\":" << std::setprecision(9);
+    std::cout << "\"tags\":" << std::setprecision(9);
     if (args.grouped) {
         std::cout << '{';
         bool first=true;
@@ -152,92 +200,170 @@ void printTags(const Tags& tags, const Options& args) {
     } else {
         writeScores(std::nullopt);
     }
-    std::cout << "}\n" << std::flush;
-    if (!std::cout) throw std::runtime_error("Failed to write JSON to stdout. Check the output destination.");
 }
+
+double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now()-start).count();
+}
+
+class Tagger {
+    const Options& args;
+    std::optional<Session> session;
+    const bool tty=isatty(STDERR_FILENO);
+
+    std::vector<float> predict(const Model& model, const Image& image, size_t done, size_t total,
+                               std::optional<double> timestamp=std::nullopt) {
+        if (tty) std::cerr << "\033[2K";
+        std::cerr << done*100/total << "% [" << done+1 << "/" << total << "] "
+                  << model.name << " at " << args.minimum(model) << "%";
+        if (timestamp) std::cerr << " • " << *timestamp << "s";
+        std::cerr << (args.gpu?" • Metal + CPU":" • CPU") << " …" << (tty?"\r":"\n");
+        try {
+            auto start=Clock::now();
+            if (!session || session->model.family!=model.family) session.emplace(model,args.gpu);
+            auto setup=elapsed(start);
+            auto result=session->predict(image);
+            if (tty) std::cerr << "\033[2K";
+            std::cerr << (done+1)*100/total << "% [" << done+1 << "/" << total << "] "
+                      << model.name << " • " << elapsed(start)
+                      << "s (setup " << setup << "s, inference " << result.inferenceSeconds << "s)";
+            if (result.inferenceSeconds>0) std::cerr << " • " << 1/result.inferenceSeconds << " frames/s";
+            if (args.gpu) std::cerr << " • Metal " << result.dispatches << " projections, " << result.gpuSeconds << "s";
+            std::cerr << '\n';
+            return std::move(result.scores);
+        } catch (const std::exception& e) {
+            session.reset();
+            auto at=timestamp ? " at "+std::to_string(*timestamp)+"s" : "";
+            const char* cause=dynamic_cast<const std::bad_alloc*>(&e)
+                ? "Insufficient memory for one frame. Close other apps and retry." : e.what();
+            throw std::runtime_error(std::string(model.name)+(args.gpu?" (Metal + CPU)":" (CPU)")+
+                                     " failed"+at+": "+cause);
+        }
+    }
+
+public:
+    explicit Tagger(const Options& args) : args(args) {}
+
+    Tags file(const fs::path& path, size_t index, size_t count) {
+        std::error_code ec;
+        if (!fs::is_regular_file(path,ec))
+            throw std::runtime_error(ec?ec.message():"Expected a regular file.");
+        if (access(path.c_str(),R_OK)!=0)
+            throw std::runtime_error("Cannot read this file. Check its permissions.");
+
+        Tags tags;
+        auto start=Clock::now();
+        if (auto image=readImage(path)) {
+            std::cerr << "Image • decode " << elapsed(start) << "s\n";
+            merge(pixai,predict(pixai,*image,index,count),args,tags);
+            return tags;
+        }
+
+        std::cerr << "0% Scanning " << path.string() << " for distinct frames …\n";
+        auto clip=readVideo(path,pixai.size);
+        std::cerr << "Video " << clip.duration << "s • " << clip.decoded << " decoded, "
+                  << clip.seeks << " seeks, " << clip.probes << " sampled • " << clip.primary.size()
+                  << " PixAI, " << clip.secondary.size() << " WD • decode " << elapsed(start) << "s\n";
+        const auto total=clip.primary.size()+clip.secondary.size();
+        size_t done=0;
+        auto tag=[&](const Model& model, std::vector<Frame>& frames) {
+            if (frames.empty()) return;
+            std::vector<float> scores;
+            for (const auto& frame:frames) {
+                auto values=predict(model,frame.image,done,total,frame.seconds);
+                if (scores.empty()) scores=std::move(values);
+                else for (size_t i=0; i<scores.size(); ++i) scores[i]=std::max(scores[i],values[i]);
+                ++done;
+            }
+            merge(model,scores,args,tags);
+            frames.clear();
+        };
+        tag(pixai,clip.primary);
+        if (!clip.secondary.empty()) {
+            tag(wd,clip.secondary);
+            session.reset();  // The next file always starts with PixAI.
+        }
+        return tags;
+    }
+};
 
 int run(int argc,char** argv) {
     auto start=Clock::now();
-    const auto program=std::filesystem::path(argv[0]).filename().string();
+    const auto program=fs::path(argv[0]).filename().string();
     if (argc==2 && std::string_view(argv[1])=="--version") {
         std::cout << program << " 1.0.0\n";
         return 0;
     }
     if (argc==2 && std::string_view(argv[1])=="--help") {
-        std::cout << "Usage: " << program << " FILE [--threshold N] [--categories LIST] [--grouped]\n"
-                  << "  --threshold   PixAI confidence in percent (integer, 0–100, default 50).\n"
+        std::cout << "Usage: " << program << " [OPTIONS] FILE_OR_DIRECTORY ...\n"
+                  << "  --recursive   Include subdirectories. Default: top level only.\n"
+                  << "  --threshold   Minimum confidence in percent (integer, 0–100, default 50).\n"
                   << "  --categories  Comma-separated categories, e.g. general,character. Default: all.\n"
                   << "                Available:";
         for (auto name:categoryNames) std::cout << ' ' << name;
         std::cout << "\n  --grouped     Group tags by category in the order above. Default: flat.\n"
                   << "  --version     Print version.\n"
-                  << "Images use PixAI. Videos and animations also use WD at 80% on distinct frames.\n"
+                  << "Images use PixAI. Videos and animations also use WD at a minimum of 80%.\n"
                   << "Uses Metal when available. Set FRAMETAG_DEVICE=cpu for CPU only.\n"
-                  << "JSON goes to stdout. Progress and errors go to stderr.\n";
+                  << "One file returns JSON. Multiple paths or directories return JSON Lines with file paths.\n"
+                  << "Errors go to stderr. Failed files also get an error row in JSON Lines (exit 1 at end).\n";
         return 0;
     }
     auto args=parse(argc,argv);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(args.path,ec))
-        throw std::runtime_error("Cannot open "+args.path.string()+": "+(ec?ec.message():"expected a regular file"));
-    if (access(args.path.c_str(), R_OK)!=0)
-        throw std::runtime_error("Cannot read "+args.path.string()+". Check file permissions.");
-    auto image=readImage(args.path);
-    Video frames;
-    std::cerr << std::fixed << std::setprecision(3);
-    if (image) {
-        frames.primary.push_back({std::move(*image),0});
-    } else {
-        std::cerr << "0% Scanning video for distinct frames …\n";
-        try {
-            frames=readVideo(args.path,pixai.size);
-        } catch (const std::exception& e) {
-            throw std::runtime_error(args.path.string()+": "+e.what());
+    bool jsonl=args.paths.size()>1;
+    std::vector<Input> inputs;
+    for (const auto& path:args.paths) {
+        std::error_code ec;
+        if (!fs::is_directory(path,ec)) {
+            inputs.push_back({path,{}});
+            continue;
         }
-        std::cerr << "Video " << frames.duration << "s • " << frames.probes << " frames sampled • "
-                  << frames.primary.size() << " PixAI, " << frames.secondary.size() << " WD • scan "
-                  << std::chrono::duration<double>(Clock::now()-start).count() << "s\n";
+        jsonl=true;
+        auto first=inputs.size();
+        collect(path,args.recursive,inputs);
+        if (inputs.size()==first) inputs.push_back({path,"No supported media files found."});
+        std::sort(inputs.begin()+first,inputs.end(),[](const auto& a,const auto& b){return a.path<b.path;});
     }
-    Tags tags;
-    const auto total=frames.primary.size()+frames.secondary.size();
-    const bool tty=isatty(STDERR_FILENO);
-    size_t done=0;
-    auto tag=[&](const Model& model, std::vector<Frame>& batch, int threshold) {
-        if (batch.empty()) return;
-        auto begin=Clock::now();
-        size_t index=0;
-        try {
-            auto prediction=predict(model,batch,args.gpu,[&](size_t i){
-                index=i;
-                if (tty) std::cerr << "\033[2K";
-                std::cerr << (done+i)*100/total << "% [" << done+i+1 << "/" << total << "] "
-                          << model.name << " at " << threshold << "%";
-                if (!image) std::cerr << " • " << batch[i].seconds << "s";
-                std::cerr << (args.gpu?" • Metal + CPU":" • CPU") << " …" << (tty?"\r":"\n");
-            });
-            const auto count=merge(model,prediction.scores,threshold/100.f,args.categories,tags);
-            auto seconds=std::chrono::duration<double>(Clock::now()-begin).count();
-            done+=batch.size();
-            if (tty) std::cerr << "\033[2K";
-            std::cerr << done*100/total << "% [" << done << "/" << total << "] " << model.name << " • "
-                      << count << " tags • " << seconds << "s (setup " << prediction.setupSeconds
-                      << "s, inference " << prediction.inferenceSeconds << "s)";
-            if (args.gpu) std::cerr << " • Metal " << prediction.dispatches << " projections, " << prediction.gpuSeconds << "s";
-            std::cerr << '\n';
-        } catch(const std::exception& e) {
-            auto location=image ? "" : " at "+std::to_string(batch[index].seconds)+"s";
-            throw std::runtime_error(std::string(model.name)+(args.gpu?" (Metal + CPU)":" (CPU)")+
-                                     " failed for "+args.path.string()+location+": "+e.what());
+    std::cerr << std::fixed << std::setprecision(3);
+    Tagger tagger(args);
+    size_t failed=0;
+    for (size_t i=0; i<inputs.size(); ++i) {
+        auto& input=inputs[i];
+        Tags tags;
+        if (input.error.empty()) {
+            try {
+                tags=tagger.file(input.path,i,inputs.size());
+            } catch (const std::exception& e) {
+                input.error=e.what();
+            }
         }
-        batch.clear();
-    };
-    tag(pixai,frames.primary,args.threshold);
-    tag(wd,frames.secondary,80);
-    auto elapsed=std::chrono::duration<double>(Clock::now()-start).count();
-    std::cerr << "Merged " << tags.size() << " tags • " << elapsed << "s • peak RSS "
+        if (!input.error.empty()) {
+            ++failed;
+            std::cerr << "frametag: " << input.path.string() << ": " << input.error << '\n';
+            if (!jsonl) continue;
+        } else {
+            std::cerr << input.path.string() << " • " << tags.size() << " tags\n";
+        }
+        std::cout << '{';
+        if (jsonl) {
+            std::cout << "\"file\":";
+            writeString(input.path.native());
+            std::cout << ',';
+        }
+        if (input.error.empty()) printTags(tags,args);
+        else {
+            std::cout << "\"error\":";
+            writeString(input.error);
+        }
+        std::cout << "}\n" << std::flush;
+        if (!std::cout) throw std::runtime_error("Failed to write JSON to stdout. Check the output destination.");
+    }
+    double seconds=elapsed(start);
+    const auto succeeded=inputs.size()-failed;
+    std::cerr << succeeded << "/" << inputs.size() << " files • " << seconds << "s • "
+              << succeeded/seconds << " files/s • peak RSS "
               << std::setprecision(1) << peakBytes()/1048576.0 << " MiB\n";
-    printTags(tags,args);
-    return 0;
+    return failed ? 1 : 0;
 }
 }
 

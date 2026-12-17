@@ -37,15 +37,14 @@ class FrameTagTests(unittest.TestCase):
 
     def test_tag_consolidation(self):
         tags = self.invoke()
-        self.assertEqual(tags['sky'], 0.9375)    # WD wins on the second frame.
+        self.assertEqual(tags['sky'], 0.9375)    # WD wins over both PixAI frames.
         self.assertEqual(tags['water'], 0.875)   # PixAI wins on the first.
         self.assertEqual(tags['series'], 0.5)
         self.assertAlmostEqual(tags['pool'], 0.8)
         self.assertNotIn('below_threshold', tags)
         self.assertEqual(list(tags.values()), sorted(tags.values(), reverse=True))
-        strict = self.invoke('--threshold', '95')
-        self.assertEqual(set(strict), {'sky', 'water', 'pool'})
-        self.assertEqual(strict['water'], 0.8125)
+        self.assertEqual(self.invoke('--threshold', '90'), {'sky': 0.9375})
+        self.assertEqual(self.invoke('--threshold', '95'), {})
 
     def test_category_filtering(self):
         groups = self.invoke('--grouped')
@@ -61,6 +60,55 @@ class FrameTagTests(unittest.TestCase):
         for invalid in ('', 'general,', 'general,unknown'):
             with self.subTest(invalid=invalid):
                 self.invoke('--categories', invalid, status=2)
+
+    def run_files(self, *args, status=0):
+        result = subprocess.run([self.cli, *args], text=True, capture_output=True,
+                                env={**os.environ, 'FRAMETAG_DEVICE': 'cpu'})
+        self.assertEqual(result.returncode, status, result.stderr)
+        return [json.loads(line) for line in result.stdout.splitlines()], result.stderr
+
+    def test_multiple_files_preserve_order_and_separate_scores(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ('sky.jpg', 'water.png', 'sky.jpg')]
+            for path in paths:
+                path.touch()
+            expected = [{'file': str(p), 'tags': {p.stem: 1}} for p in paths]
+            rows, _ = self.run_files(*paths)
+            self.assertEqual(rows, expected)
+
+    def test_directory_and_recursive_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            nested = root / 'b'
+            nested.mkdir()
+            (nested / 'cycle').symlink_to(root, target_is_directory=True)
+            for name in ('z.PNG', 'b/sky.jpg', 'a.png', 'notes.txt'):
+                (root / name).touch()
+            rows, _ = self.run_files(root)
+            self.assertEqual([r['file'] for r in rows], [str(root / f) for f in ('a.png', 'z.PNG')])
+            rows, _ = self.run_files(self.video, root, '--recursive', '--grouped', '--categories', 'general')
+            self.assertEqual([r['file'] for r in rows],
+                             [str(self.video), *(str(root / f) for f in ('a.png', 'b/sky.jpg', 'z.PNG'))])
+            self.assertEqual(rows[2]['tags'], {'general': {'sky': 1}})
+            single, _ = self.run_files(nested)
+            self.assertEqual(single, [{'file': str(nested / 'sky.jpg'), 'tags': {'sky': 1}}])
+
+    def test_partial_failures_and_escaping(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / f for f in ('sky.jpg', 'bad-inference.jpg', 'water.jpg',
+                                                'corrupt.jpg', 'a"b\\c\nd.png', 'missing.jpg')]
+            for path in paths[:-1]:
+                path.touch()
+            rows, _ = self.run_files(*paths, status=1)
+            self.assertEqual([row['file'] for row in rows], list(map(str, paths)))
+            self.assertEqual(rows[0]['tags'], {'sky': 1})
+            self.assertIn('Invalid image tensor', rows[1]['error'])
+            self.assertEqual(rows[2]['tags'], {'water': 1})
+            self.assertIn('Incomplete image data', rows[3]['error'])
+            self.assertEqual(rows[4]['tags'], {'water': 1})
+            self.assertIn('error', rows[5])
+            self.assertEqual(self.run_files(paths[3], status=1)[0], [])
+            self.assertEqual(self.run_files(paths[0])[0], [{'tags': {'sky': 1}}])
 
     def test_frame_sampling(self):
         subprocess.run([self.sampler, 'sampling'], check=True)

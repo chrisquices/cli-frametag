@@ -13,6 +13,20 @@ struct Device {
     ProjectionOps& stats;
     Bytes weights;
     id<MTLCommandQueue> queue = nil;
+    id<MTLBuffer> input = nil, output = nil;
+
+    // ORT runs projections sequentially. Use its pages directly when possible.
+    // Unaligned tensors share two staging buffers across the entire session.
+    id<MTLBuffer> activation(void* data, size_t length, id<MTLBuffer> __strong& staging) {
+        if ((reinterpret_cast<uintptr_t>(data) | length) % 16384 == 0) {
+            auto direct = [queue.device newBufferWithBytesNoCopy:data length:length
+                options:MTLResourceStorageModeShared deallocator:nil];
+            if (direct) return direct;
+        }
+        if (staging.length < length)
+            staging = [queue.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        return staging;
+    }
 
     Device(ProjectionOps& stats, Bytes weights, bool gpu): stats(stats), weights(weights) {
         if (weights.empty()) throw std::runtime_error("Missing embedded projection weights. Rebuild the executable.");
@@ -27,6 +41,7 @@ struct Projection {
     Device& device;
     size_t k, n, width;
     const uint8_t* weight;
+    id<MTLBuffer> operand = nil;
 
     Projection(Device& d, Ort::ConstKernelInfo info, size_t width): device(d), width(width) {
         k = info.GetAttribute<int64_t>("rows");
@@ -53,20 +68,23 @@ struct Projection {
             throw std::runtime_error("Accelerate could not multiply the activation and weight tensors.");
     }
 
-    void metal(size_t m, const void* a, void* out) const {
+    void metal(size_t m, const void* a, void* out) {
         @autoreleasepool {
             id<MTLDevice> gpu = device.queue.device;
-            const size_t bytes = k*n*width, outputSize = m*n*width;
-            // The signed operand is page aligned and read-only. Commands finish
-            // before any of the activation, result or weight buffers are released.
-            auto b = [gpu newBufferWithBytesNoCopy:const_cast<uint8_t*>(weight)
-                length:(bytes+16383)&~size_t(16383) options:MTLResourceStorageModeShared deallocator:nil];
+            const size_t bytes = k*n*width, inputSize = m*k*width, outputSize = m*n*width;
+            // The mapped, page-aligned weights outlive the session. Cache only
+            // the no-copy view so fallback allocations don't duplicate the model.
+            if (!operand)
+                operand = [gpu newBufferWithBytesNoCopy:const_cast<uint8_t*>(weight)
+                    length:(bytes+16383)&~size_t(16383) options:MTLResourceStorageModeShared deallocator:nil];
+            auto b = operand;
             if (!b) b = [gpu newBufferWithBytes:weight length:bytes options:MTLResourceStorageModeShared];
-            auto x = [gpu newBufferWithBytes:a length:m*k*width options:MTLResourceStorageModeShared];
-            auto y = [gpu newBufferWithLength:outputSize options:MTLResourceStorageModeShared];
+            auto x = device.activation(const_cast<void*>(a),inputSize,device.input);
+            auto y = device.activation(out,outputSize,device.output);
             auto command = [device.queue commandBuffer];
             if (!x || !y || !b || !command)
                 throw std::runtime_error("Metal could not allocate matrix buffers. Close memory-heavy apps or run on CPU.");
+            if (x.contents != a) memcpy(x.contents, a, inputSize);
             auto matrix = [&](id<MTLBuffer> buffer, size_t rows, size_t columns) {
                 auto desc = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:columns
                     rowBytes:columns*width dataType:width==2 ? MPSDataTypeFloat16 : MPSDataTypeFloat32];
@@ -78,6 +96,7 @@ struct Projection {
             [op encodeToCommandBuffer:command leftMatrix:matrix(x,m,k) rightMatrix:matrix(b,k,n)
                          resultMatrix:matrix(y,m,n)];
             [command commit];
+            // The next ORT node can read this output as soon as ComputeV2 returns.
             [command waitUntilCompleted];
             if (command.status != MTLCommandBufferStatusCompleted) {
                 const char* reason = command.error.localizedDescription.UTF8String;
@@ -85,7 +104,7 @@ struct Projection {
             }
             device.stats.dispatches++;
             device.stats.gpuSeconds += command.GPUEndTime - command.GPUStartTime;
-            memcpy(out, y.contents, outputSize);
+            if (y.contents != out) memcpy(out, y.contents, outputSize);
         }
     }
 

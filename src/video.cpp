@@ -85,9 +85,10 @@ Image convert(SwsContext* scaler, AVFormatContext* input, AVStream* stream,
     }
     return image;
 }
-}
 
-Video readVideo(const std::filesystem::path& file, size_t maxEdge) {
+struct SeekFailed {};
+
+Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
     av_log_set_level(AV_LOG_ERROR);
     // Open only the requested file. A playlist cannot open other media or URLs.
     auto path=std::filesystem::absolute(file).string();
@@ -132,33 +133,73 @@ Video readVideo(const std::filesystem::path& file, size_t maxEdge) {
     const double fallback=rate.num>0 && rate.den>0 ? 1/av_q2d(rate) : 1./30;
     const bool animation=params->codec_id==AV_CODEC_ID_GIF || params->codec_id==AV_CODEC_ID_APNG ||
                          params->codec_id==AV_CODEC_ID_WEBP_ANIM;
-    // Inspect more frequently on short clips. For longer videos spread the
-    // analysis across the whole timeline. The model budgets are applied later.
+    const bool sparse=allowSeeks && !animation && estimate>Sampler::fullBudgetSeconds &&
+        (io->seekable&AVIO_SEEKABLE_NORMAL) &&
+        (declared>0 || input->duration_estimation_method!=AVFMT_DURATION_FROM_BITRATE);
+    // Oversample the inference budget for scene selection. Short clips still
+    // get dense coverage, including every composited frame of an animation.
     double step=1./12;
-    if (estimate>0) step=std::max(estimate/1440.,std::min(estimate/96.,0.125));
-    if (animation) step=0;
+    if (sparse) step=estimate/(3*Sampler::maxSamples);
+    else if (animation) step=0;
+    else if (estimate>0) step=std::max(estimate/1440.,std::min(estimate/96.,0.125));
     auto scaler=own<sws_free_context>(sws_alloc_context());
     auto frame=own<av_frame_free>(av_frame_alloc());
     auto packet=own<av_packet_free>(av_packet_alloc());
     Sampler sampler;
     double next=0, end=0, previous=-1;
     std::optional<double> origin;
+    size_t decoded=0, seeks=0;
+    bool afterSeek=false, needKey=false;
+
+    auto seekAhead=[&]() {
+        // Avoid flushing the decoder to revisit the same group of pictures.
+        const double lead=std::max(0.25,8*fallback);
+        if (next-end<=lead) return;
+        double stamp=(*origin+next)/tick;
+        if (stamp>=double(INT64_MAX) || stamp<=double(INT64_MIN)) throw SeekFailed{};
+        auto target=static_cast<int64_t>(std::floor(stamp));
+        // Some demuxers (notably Matroska) initially index just the packets
+        // read so far. A stale last entry cannot rule out a later keyframe.
+        auto count=avformat_index_get_entries_count(stream);
+        auto last=count ? avformat_index_get_entry(stream,count-1) : nullptr;
+        if (last && last->timestamp>=target && !(input->iformat->flags&AVFMT_TS_DISCONT)) {
+            auto key=avformat_index_get_entry_from_timestamp(stream,target,AVSEEK_FLAG_BACKWARD);
+            if (!key || key->timestamp*tick-*origin<=end+lead) return;
+        } else {
+            // Without a complete index, a seek can land on a non-key packet.
+            // Leave time to reach the next independently decodable picture.
+            constexpr double preroll=2;
+            if (next-end<=preroll+lead) return;
+            target=static_cast<int64_t>(std::floor((*origin+next-preroll)/tick));
+        }
+        if (av_seek_frame(input.get(),index,target,AVSEEK_FLAG_BACKWARD)<0) throw SeekFailed{};
+        avcodec_flush_buffers(decoder.get());
+        afterSeek=needKey=true;
+        ++seeks;
+    };
 
     auto decode=[&](const AVPacket* data) {
         int status=avcodec_send_packet(decoder.get(),data);
+        if (afterSeek && status<0) throw SeekFailed{};
         if (status<0) check(status,std::string("Cannot read ")+codec->name+" packet near "+std::to_string(end)+"s");
         for (;;) {
             status=avcodec_receive_frame(decoder.get(),frame.get());
             if (status==AVERROR(EAGAIN) || status==AVERROR_EOF) return;
+            if (afterSeek && (status<0 || frame->decode_error_flags)) throw SeekFailed{};
             if (status<0) check(status,std::string("Cannot decode ")+codec->name+" frame near "+std::to_string(end)+"s");
             if ((frame->flags&AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags)
                 throw std::runtime_error("Damaged video frame near "+std::to_string(end)+"s. Re-download the file.");
+            ++decoded;
             double seconds=end;
             if (frame->best_effort_timestamp!=AV_NOPTS_VALUE) {
                 double pts=frame->best_effort_timestamp*tick;
                 if (!origin) origin=pts-end;
-                if (pts-*origin>previous) seconds=pts-*origin;
+                if (sparse || pts-*origin>previous) seconds=pts-*origin;
+            } else if (sparse) {
+                throw SeekFailed{};
             }
+            if (afterSeek && seconds>next+std::max(0.25,2*fallback)) throw SeekFailed{};
+            afterSeek=false;
             previous=seconds;
             end=seconds+(frame->duration>0 ? frame->duration*tick : fallback);
             if (seconds+1e-8>=next) {
@@ -169,19 +210,41 @@ Video readVideo(const std::filesystem::path& file, size_t maxEdge) {
         }
     };
     for (;;) {
+        double before=next;
         int status=av_read_frame(input.get(),packet.get());
         if (status==AVERROR_EOF) break;
         check(status,"Error reading the video stream");
-        if (packet->stream_index==index) {
+        if (packet->stream_index==index && (!needKey || (packet->flags&AV_PKT_FLAG_KEY))) {
+            needKey=false;
             if (packet->flags&AV_PKT_FLAG_CORRUPT)
                 throw std::runtime_error("Damaged video packet near "+std::to_string(end)+"s. Check for an incomplete download.");
             decode(packet.get());
         }
         av_packet_unref(packet.get());
+        if (sparse && next!=before) {
+            if (next+1e-8>=estimate) break;
+            seekAhead();
+        }
     }
     check(io->error,"I/O error while reading the video file");
-    decode(nullptr); // delayed frames, including B-frames at the end
-    if (declared>0 && std::abs(end-declared)<=std::max(tick,fallback)) end=declared;
-    return sampler.finish(end);
+    if (!sparse || next+1e-8<estimate) decode(nullptr); // drain delayed B-frames at EOF
+    if (sparse && (afterSeek || next+1e-8<estimate)) throw SeekFailed{};
+    if (sparse) end=estimate;
+    else if (declared>0 && std::abs(end-declared)<=std::max(tick,fallback)) end=declared;
+    auto video=sampler.finish(end);
+    video.decoded=decoded;
+    video.seeks=seeks;
+    return video;
+}
+}
+
+Video readVideo(const std::filesystem::path& file, size_t maxEdge) {
+    try {
+        return scan(file,maxEdge,true);
+    } catch (const SeekFailed&) {
+        // A failed seek can leave both the demuxer and decoder at an unknown
+        // position. Reopen the source and discard the incomplete selection.
+        return scan(file,maxEdge,false);
+    }
 }
 }

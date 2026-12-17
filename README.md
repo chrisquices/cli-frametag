@@ -33,7 +33,9 @@ FrameTag runs offline as a single executable. You can copy it between supported 
 
 PixAI tags still images and representative frames from videos and animations. WD EVA02 tags additional distinct frames.
 
-The frame budget grows with clip length up to three minutes, reaching **12 PixAI frames and 36 WD frames**. Longer videos use the same limits across the full timeline. A 99% similarity check compares small regions to preserve local changes. A static clip may need only one prediction.
+The frame budget grows with clip length up to three minutes, reaching **12 PixAI frames and 36 WD frames**. A 99% similarity check compares small regions to preserve local changes. A static clip may need only one prediction.
+
+For longer videos, FrameTag spreads candidate timestamps across the full timeline, seeks to nearby keyframes and decodes forward. Short clips, animations and files without reliable duration or seeking use sequential decoding.
 
 ### Supported formats
 
@@ -75,7 +77,7 @@ To [build the binary](#building-the-binary), you also need the following.
 
 ## Usage
 
-Open a terminal in `dist/` or wherever you copied `frametag`. Pass one local file per command.
+Open a terminal in `dist/` or wherever you copied `frametag`. Pass one or more local files or folders.
 
 ```bash
 ./frametag image.jpg
@@ -83,14 +85,17 @@ Open a terminal in `dist/` or wherever you copied `frametag`. Pass one local fil
 ./frametag image.jpg --categories general,character,copyright
 ./frametag image.jpg --categories character,rating --grouped
 ./frametag "my video.mp4" > tags.json
+./frametag first.jpg second.png clip.mp4 > tags.jsonl
+./frametag ./photos --recursive > photos.jsonl
 ```
 
 ### Parameters
 
 | Parameter | Description |
 | --- | --- |
-| `FILE` | Path to an image, video, or animation. Quote paths containing spaces. |
-| `--threshold N` | Minimum PixAI confidence as a whole percentage from 0 to 100. Defaults to 50. WD EVA02 stays at 80%. |
+| `PATH ...` | Files or folders in the order you want to process them. Quote paths containing spaces. |
+| `--recursive` | Include subfolders. The default scans only the top level. |
+| `--threshold N` | Minimum confidence as a whole percentage from 0 to 100. Defaults to 50. WD uses the higher of 80 and this value. |
 | `--categories LIST` | Include only the listed categories, separated by commas. Defaults to all six. |
 | `--grouped` | Group tags by category. The default JSON is flat. |
 | `--help` | Show usage and exit. |
@@ -100,6 +105,8 @@ Categories follow PixAI's order of `general`, `character`, `copyright`, `style`,
 
 ### Device
 
+FrameTag processes one image or video frame at a time. Consecutive images reuse the loaded PixAI model.
+
 FrameTag uses Metal when available. To run on the CPU alone, set `FRAMETAG_DEVICE` for that command.
 
 ```bash
@@ -108,7 +115,7 @@ FRAMETAG_DEVICE=cpu ./frametag image.jpg
 
 ### Output
 
-FrameTag writes JSON to `stdout` and sends progress, timings, and errors to `stderr`. Use `> tags.json` to save just the results.
+FrameTag writes results to `stdout` and reports progress, decoding and inference times, throughput, and peak memory on `stderr`. A single file returns one JSON object.
 
 ```json
 {
@@ -134,6 +141,18 @@ With `--categories general,character --grouped`, only those two categories appea
   }
 }
 ```
+
+### Multiple files and folders
+
+Multiple paths or a folder produce JSON Lines, one object per file. FrameTag processes folders in sorted path order, skipping unrelated extensions and symbolic links. A folder with one matching file still returns its path.
+
+```jsonl
+{"file":"first.jpg","tags":{"outdoors":0.98,"sunset":0.87}}
+{"file":"missing.png","error":"No such file or directory"}
+{"file":"clip.mp4","tags":{"water":0.93}}
+```
+
+FrameTag continues after file errors and exits with `1` if any file failed. A successful run exits with `0`. Invalid arguments exit immediately with `2`. A failed single-file command writes only to `stderr`.
 
 ---
 
