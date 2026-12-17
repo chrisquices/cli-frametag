@@ -42,7 +42,7 @@ For longer videos, FrameTag spreads candidate timestamps across the full timelin
 | Media | Common formats |
 | --- | --- |
 | Images | JPEG (JPG), PNG, WebP, HEIC, HEIF, AVIF, TIFF, BMP |
-| Images (Animated) | GIF, APNG, animated WebP |
+| Images (Animated) | GIF, APNG, animated WebP, animated AVIF |
 | Videos | MP4, MOV, M4V, MKV, WebM, AVI, MPEG-TS |
 
 FrameTag tags the first page of a multi-page TIFF or other non-animated image container.

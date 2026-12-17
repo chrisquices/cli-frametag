@@ -109,7 +109,7 @@ std::optional<Image> readImage(const std::filesystem::path& file) {
             // Only timed images go to FFmpeg. For documents such as TIFF, tag page zero.
             NSString* type = (__bridge NSString*)CGImageSourceGetType(source.get());
             NSArray* animated = @[@"com.compuserve.gif", @"public.png", @"org.webmproject.webp",
-                                  @"public.heics", @"public.avif", @"public.jpeg-xl"];
+                                  @"public.heics", @"public.avif", @"public.avis", @"public.jpeg-xl"];
             if (!type || [animated containsObject:type] || properties[(__bridge NSString*)kCGImagePropertyHEICSDictionary])
                 return std::nullopt;
         }

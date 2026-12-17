@@ -131,8 +131,10 @@ Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
     const double estimate=declared>0 ? declared : std::max<int64_t>(0,input->duration)/double(AV_TIME_BASE);
     const auto rate=av_guess_frame_rate(input.get(),stream,nullptr);
     const double fallback=rate.num>0 && rate.den>0 ? 1/av_q2d(rate) : 1./30;
+    const auto* brand=av_dict_get(input->metadata,"major_brand",nullptr,0);
     const bool animation=params->codec_id==AV_CODEC_ID_GIF || params->codec_id==AV_CODEC_ID_APNG ||
-                         params->codec_id==AV_CODEC_ID_WEBP_ANIM;
+                         params->codec_id==AV_CODEC_ID_WEBP_ANIM ||
+                         (params->codec_id==AV_CODEC_ID_AV1 && brand && std::strcmp(brand->value,"avis")==0);
     const bool sparse=allowSeeks && !animation && estimate>Sampler::fullBudgetSeconds &&
         (io->seekable&AVIO_SEEKABLE_NORMAL) &&
         (declared>0 || input->duration_estimation_method!=AVFMT_DURATION_FROM_BITRATE);
