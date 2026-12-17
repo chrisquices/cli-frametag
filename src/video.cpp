@@ -192,7 +192,11 @@ Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
         for (;;) {
             status=avcodec_receive_frame(decoder.get(),frame.get());
             if (status==AVERROR(EAGAIN) || status==AVERROR_EOF) return;
-            if (status==AVERROR_INVALIDDATA) return skipDamage();
+            if (status==AVERROR_INVALIDDATA) {
+                // Delayed frames can still be available, including while draining at EOF.
+                skipDamage();
+                continue;
+            }
             if (afterSeek && status<0) throw SeekFailed{};
             if (status<0) check(status,std::string("Cannot decode ")+codec->name+" frame near "+std::to_string(end)+"s");
             if ((frame->flags&AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags) {
@@ -204,7 +208,12 @@ Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
             double seconds=end;
             if (frame->best_effort_timestamp!=AV_NOPTS_VALUE) {
                 double pts=frame->best_effort_timestamp*tick;
-                if (!origin) origin=pts-end;
+                if (!origin) {
+                    origin=pts-end;
+                    // Preserve timestamps when the first keyframe was damaged.
+                    if (damaged && stream->start_time!=AV_NOPTS_VALUE)
+                        origin=std::min(*origin,stream->start_time*tick);
+                }
                 if (sparse || pts-*origin>previous) seconds=pts-*origin;
             } else if (sparse) {
                 throw SeekFailed{};

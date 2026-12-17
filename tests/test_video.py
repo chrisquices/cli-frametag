@@ -18,6 +18,20 @@ def ffmpeg(*args):
                     '-filter_threads', '1', *args], check=True, timeout=90)
 
 
+def damage_packets(source, indices):
+    packets = json.loads(subprocess.check_output([
+        'ffprobe', '-loglevel', 'error', '-select_streams', 'v:0', '-show_packets',
+        '-show_entries', 'packet=pos,size', '-of', 'json', source], timeout=30))['packets']
+    data = bytearray(source.read_bytes())
+    for index in indices:
+        packet = packets[index]
+        start, size = int(packet['pos']), int(packet['size'])
+        data[start:start+size] = bytes(size)
+    path = source.with_name('damaged-' + source.name)
+    path.write_bytes(data)
+    return path
+
+
 class VideoTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -85,26 +99,25 @@ class VideoTests(unittest.TestCase):
 
     def test_damaged_frames(self):
         # Intra-only MJPEG lets us damage one frame without losing the others.
-        packets = json.loads(subprocess.check_output([
-            'ffprobe', '-loglevel', 'error', '-show_packets', '-show_entries',
-            'packet=pos,size', '-of', 'json', self.short]))['packets']
-        path = self.folder / 'damaged.avi'
-        data = bytearray(self.short.read_bytes())
-
-        def damage(packet):
-            start, size = int(packet['pos']), int(packet['size'])
-            data[start:start+size] = bytes(size)
-
-        damage(packets[3])
-        path.write_bytes(data)
+        path = damage_packets(self.short, [3])
         _, decoded, _, probes, damaged, _ = self.scan(path)
         self.assertEqual((decoded, probes, damaged), (7, 7, 1))
-        for packet in packets:
-            damage(packet)
-        path.write_bytes(data)
+        path = damage_packets(self.short, range(8))
         bad = subprocess.run([self.scanner, path], text=True, capture_output=True, timeout=15)
         self.assertEqual(bad.returncode, 1)
         self.assertIn('No video frames could be decoded', bad.stderr)
+
+    def test_damaged_h264_start_and_end(self):
+        path = self.folder / 'reordered.mp4'
+        ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=10:duration=3',
+               '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-g', '10',
+               '-bf', '2', '-x264-params', 'b-adapt=0:b-pyramid=none', '-sc_threshold', '0', path)
+        # The first keyframe takes its dependent pictures with it. The last
+        # packet is a B-frame, with a good frame still waiting to be drained.
+        for index, expected in [(0, 20), (-1, 29)]:
+            with self.subTest(packet=index):
+                duration, decoded, _, _, damaged, _ = self.scan(damage_packets(path, [index]))
+                self.assertEqual((duration, decoded, damaged), (3, expected, 1))
 
     def test_animations(self):
         for extension in ('gif', 'apng', 'webp'):
@@ -120,11 +133,12 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual(self.scan(path), (2, 8, 0, 8, 0, 0))
 
     def test_standalone_binary(self):
-        # Exercise both embedded models on a runner without a Metal device.
+        # Start both workers together to exercise ONNX custom operator registration.
         result = subprocess.run([ROOT / 'dist/frametag', self.short, '--categories', 'rating',
-                                 '--threshold', '0'], check=True, text=True, capture_output=True,
+                                 '--threshold', '0', '--parallel', '2'], check=True, text=True, capture_output=True,
                                 env={**os.environ, 'FRAMETAG_DEVICE': 'cpu'}, timeout=300)
         self.assertIn('2 PixAI, 6 WD', result.stderr)
+        self.assertIn('Worker 2', result.stderr)
         ratings = json.loads(result.stdout)['tags']
         self.assertEqual(set(ratings), {'rating:g', 'rating:s', 'rating:q', 'rating:e'})
         self.assertTrue(all(math.isfinite(v) and 0 <= v <= 1 for v in ratings.values()))

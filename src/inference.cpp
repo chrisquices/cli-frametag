@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 
 namespace frametag {
@@ -84,7 +85,13 @@ struct Session::Impl {
     }
 };
 
-Session::Session(const Model& model, bool gpu) : model(model), impl(std::make_unique<Impl>(model,gpu)) {}
+Session::Session(const Model& model, bool gpu) : model(model) {
+    // ONNX registers the custom projection domain globally during setup.
+    // Concurrent first registrations can race. Only construction needs the lock.
+    static std::mutex startup;
+    std::lock_guard lock(startup);
+    impl=std::make_unique<Impl>(model,gpu);
+}
 Session::~Session() = default;
 
 Prediction Session::predict(const Image& image) {
