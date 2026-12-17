@@ -92,7 +92,7 @@ def main():
             resources.update(assets(name, directory, checksums))
         binary = directory/'frametag'
         package(host, binary, resources)
-        subprocess.run([binary, '--version'], check=True)
+        subprocess.run([binary, '--help'], stdout=subprocess.DEVNULL, check=True)
         size = binary.stat().st_size
         os.replace(binary, dist/binary.name)
         print(f'{binary.name} • {size:,} bytes', flush=True)

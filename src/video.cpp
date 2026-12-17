@@ -148,7 +148,7 @@ Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
     Sampler sampler;
     double next=0, end=0, previous=-1;
     std::optional<double> origin;
-    size_t decoded=0, seeks=0;
+    size_t decoded=0, seeks=0, damaged=0;
     bool afterSeek=false, needKey=false;
 
     auto seekAhead=[&]() {
@@ -178,17 +178,28 @@ Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
         ++seeks;
     };
 
+    auto skipDamage=[&] {
+        // A corrupt result just after seeking can also mean a bad seek. Reopen
+        // sequentially before deciding to drop anything from the actual stream.
+        if (afterSeek) throw SeekFailed{};
+        ++damaged;
+    };
     auto decode=[&](const AVPacket* data) {
         int status=avcodec_send_packet(decoder.get(),data);
+        if (status==AVERROR_INVALIDDATA) return skipDamage();
         if (afterSeek && status<0) throw SeekFailed{};
         if (status<0) check(status,std::string("Cannot read ")+codec->name+" packet near "+std::to_string(end)+"s");
         for (;;) {
             status=avcodec_receive_frame(decoder.get(),frame.get());
             if (status==AVERROR(EAGAIN) || status==AVERROR_EOF) return;
-            if (afterSeek && (status<0 || frame->decode_error_flags)) throw SeekFailed{};
+            if (status==AVERROR_INVALIDDATA) return skipDamage();
+            if (afterSeek && status<0) throw SeekFailed{};
             if (status<0) check(status,std::string("Cannot decode ")+codec->name+" frame near "+std::to_string(end)+"s");
-            if ((frame->flags&AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags)
-                throw std::runtime_error("Damaged video frame near "+std::to_string(end)+"s. Re-download the file.");
+            if ((frame->flags&AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags) {
+                skipDamage();
+                av_frame_unref(frame.get());
+                continue;
+            }
             ++decoded;
             double seconds=end;
             if (frame->best_effort_timestamp!=AV_NOPTS_VALUE) {
@@ -216,9 +227,8 @@ Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
         check(status,"Error reading the video stream");
         if (packet->stream_index==index && (!needKey || (packet->flags&AV_PKT_FLAG_KEY))) {
             needKey=false;
-            if (packet->flags&AV_PKT_FLAG_CORRUPT)
-                throw std::runtime_error("Damaged video packet near "+std::to_string(end)+"s. Check for an incomplete download.");
-            decode(packet.get());
+            if (packet->flags&AV_PKT_FLAG_CORRUPT) skipDamage();
+            else decode(packet.get());
         }
         av_packet_unref(packet.get());
         if (sparse && next!=before) {
@@ -228,12 +238,16 @@ Video scan(const std::filesystem::path& file, size_t maxEdge, bool allowSeeks) {
     }
     check(io->error,"I/O error while reading the video file");
     if (!sparse || next+1e-8<estimate) decode(nullptr); // drain delayed B-frames at EOF
-    if (sparse && (afterSeek || next+1e-8<estimate)) throw SeekFailed{};
-    if (sparse) end=estimate;
+    if (sparse && afterSeek) throw SeekFailed{};
+    // A longer audio track can inflate the container duration. At a clean
+    // video EOF, use the last decoded frame instead of rescanning the file.
+    if (sparse && next+1e-8>=estimate) end=estimate;
     else if (declared>0 && std::abs(end-declared)<=std::max(tick,fallback)) end=declared;
     auto video=sampler.finish(end);
     video.decoded=decoded;
     video.seeks=seeks;
+    video.damaged=damaged;
+    video.retried=!allowSeeks;
     return video;
 }
 }

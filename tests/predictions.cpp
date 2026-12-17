@@ -4,17 +4,22 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 
 namespace frametag {
+static std::promise<void> nextImage;
+
 bool hasGPU() { return false; }
 uint64_t peakBytes() { return 0; }
 
 std::optional<Image> readImage(const std::filesystem::path& file) {
     if (file.extension()==".mp4") return std::nullopt;
     if (file.stem()=="corrupt") throw std::runtime_error("Incomplete image data");
+    if (file.stem()=="signal") nextImage.set_value();
     auto marker=file.stem()=="bad-inference" ? 255 : file.stem()=="sky" ? 1 : 2;
+    if (file.stem()=="wait") marker=7;
     return Image{1,1,{static_cast<uint8_t>(marker),0,0,255}};
 }
 
@@ -78,7 +83,12 @@ static void requireOverlap(const Session& session) {
 Prediction Session::predict(const Image& image) {
     if (std::getenv("FRAMETAG_TEST_OVERLAP")) requireOverlap(*this);
     Prediction result{};
-    const auto marker=image.pixels.at(0);
+    auto marker=image.pixels.at(0);
+    if (marker==7) {
+        if (nextImage.get_future().wait_for(std::chrono::seconds(3))!=std::future_status::ready)
+            throw std::runtime_error("Next image was not decoded during inference");
+        marker=1;
+    }
     if (marker==255) throw std::runtime_error("Invalid image tensor");
     if (model.family==Family::PixAI && marker==3)
         result.scores={0.75f,0.875f,0,0.5f,0,0.49f,0.75f};

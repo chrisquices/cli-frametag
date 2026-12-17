@@ -4,8 +4,13 @@
 #include <stdexcept>
 
 namespace frametag {
+static id<MTLDevice> metalDevice() {
+    static id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+    return device;
+}
+
 bool hasGPU() {
-    @autoreleasepool { return MTLCreateSystemDefaultDevice() != nil; }
+    @autoreleasepool { return metalDevice() != nil; }
 }
 
 namespace {
@@ -31,7 +36,7 @@ struct Device {
     Device(ProjectionOps& stats, Bytes weights, bool gpu): stats(stats), weights(weights) {
         if (weights.empty()) throw std::runtime_error("Missing embedded projection weights. Rebuild the executable.");
         if (gpu) {
-            queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+            queue = [metalDevice() newCommandQueue];
             if (!queue) throw std::runtime_error("No Metal device. Use FRAMETAG_DEVICE=cpu.");
         }
     }

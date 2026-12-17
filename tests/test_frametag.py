@@ -112,6 +112,26 @@ class FrameTagTests(unittest.TestCase):
             rows, _ = self.run_files(*paths)
             self.assertEqual(rows, expected)
 
+    def test_single_worker_reads_ahead(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ('wait.png', 'signal.png')]
+            for path in paths:
+                path.touch()
+            rows, _ = self.run_files(*paths)
+            self.assertEqual([r['tags'] for r in rows], [{'sky': 1}, {'water': 1}])
+
+    def test_folder_natural_order_and_appledouble_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            names = ['IMG_0.jpg', 'IMG_2.jpg', 'IMG_02.jpg', 'IMG_9.jpg', 'IMG_10.jpg',
+                     'IMG_123456789123456789123456789.jpg', 'IMG_9999999999999999999999999999.jpg']
+            for name in reversed(names + ['._IMG_2.jpg', '._movie.mp4']):
+                (root / name).touch()
+            rows, _ = self.run_files(root, '--parallel', '2')
+            self.assertEqual([Path(row['file']).name for row in rows], names)
+            ordered, _ = self.run_files(root / names[-1], root / names[0])
+            self.assertEqual([Path(row['file']).name for row in ordered], [names[-1], names[0]])
+
     def test_directory_and_recursive_order(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -142,7 +162,7 @@ class FrameTagTests(unittest.TestCase):
             self.assertEqual(rows[2]['tags'], {'water': 1})
             self.assertIn('Incomplete image data', rows[3]['error'])
             self.assertEqual(rows[4]['tags'], {'water': 1})
-            self.assertIn('error', rows[5])
+            self.assertEqual(rows[5]['error'], 'No such file or directory')
             self.assertEqual(self.run_files(paths[3], status=1)[0], [])
             self.assertEqual(self.run_files(paths[0])[0], [{'tags': {'sky': 1}}])
 

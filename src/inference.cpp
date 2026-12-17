@@ -54,8 +54,17 @@ static std::vector<float> readScores(const Model& model, const Ort::Value& resul
     return scores;
 }
 
+static Ort::Env& environment() {
+    static Ort::Env env=[] {
+        Ort::Env runtime{ORT_LOGGING_LEVEL_ERROR,"frametag"};
+        runtime.DisableTelemetryEvents();
+        return runtime;
+    }();
+    return env;
+}
+
 struct Session::Impl {
-    Ort::Env env{ORT_LOGGING_LEVEL_ERROR,"frametag"};
+    Ort::Env& env=environment();
     Ort::SessionOptions options;
     Resource file, weights;
     ProjectionOps ops;
@@ -65,7 +74,6 @@ struct Session::Impl {
     Impl(const Model& model, bool gpu)
         : file(model.name), weights(std::string(model.name)+"_weights"),
           ops(options,weights.bytes,gpu), gpu(gpu) {
-        env.DisableTelemetryEvents();
         options.SetIntraOpNumThreads(computeThreads());
         options.SetInterOpNumThreads(1);
         options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
