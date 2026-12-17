@@ -21,6 +21,7 @@ namespace {
 using namespace frametag;
 namespace fs=std::filesystem;
 using Clock=std::chrono::steady_clock;
+constexpr int maxWorkers=5;
 constexpr std::array<std::string_view,6> categoryNames{
     "general","character","copyright","style","meta","rating"
 };
@@ -84,11 +85,12 @@ Options parse(int argc, char** argv) {
             args.threshold=integer(argv[i],"--threshold needs a whole percentage from 0 to 100.");
             if (args.threshold<0 || args.threshold>100) throw std::invalid_argument("--threshold must be between 0 and 100.");
         } else if (!positional && arg=="--parallel") {
-            if (setParallel || ++i==argc) throw std::invalid_argument("Supply --parallel once, followed by 1 or 2.");
+            constexpr auto error="Supply --parallel once, followed by an integer from 1 to 5.";
+            if (setParallel || ++i==argc) throw std::invalid_argument(error);
             setParallel=true;
-            const auto value=std::string_view(argv[i]);
-            if (value!="1" && value!="2") throw std::invalid_argument("--parallel must be 1 or 2.");
-            args.parallel=value=="2" ? 2 : 1;
+            const int workers=integer(argv[i],error);
+            if (workers<1 || workers>maxWorkers) throw std::invalid_argument(error);
+            args.parallel=workers;
         } else if (!positional && arg=="--recursive") {
             args.recursive=true;
         } else if (!positional && arg=="--categories") {
@@ -115,6 +117,22 @@ Options parse(int argc, char** argv) {
         args.gpu=hasGPU();
     }
     return args;
+}
+
+size_t workerLimit(size_t requested) {
+    if (requested==1) return 1;
+    // Based on measured PixAI peaks. Leave space for decoding and use at least one worker.
+    constexpr size_t perWorkerMiB=2560, reserveMiB=512;
+    const auto available=availableBytes();
+    const auto memoryMiB=available.value_or(0)/(1024*1024);
+    size_t workers=requested;
+    while (workers>1 && memoryMiB<reserveMiB+workers*perWorkerMiB) --workers;
+    if (workers<requested) {
+        if (available) std::cerr << "Not enough memory for " << requested << " workers (" << memoryMiB << " MiB available). ";
+        else std::cerr << "Could not determine available memory. ";
+        std::cerr << "Falling back to " << workers << (workers==1 ? " worker.\n" : " workers.\n");
+    }
+    return workers;
 }
 
 void merge(const Model& model, const std::vector<float>& scores, const Options& args, Tags& tags) {
@@ -221,11 +239,14 @@ void printTags(const Tags& tags, const Options& args) {
             if (category && match.category!=*category) continue;
             if (!first) std::cout << ',';
             first=false;
-            std::cout << key << ':' << match.score;
+            char score[32];
+            auto [end,error]=std::to_chars(score,score+sizeof score,match.score);
+            if (error!=std::errc{}) throw std::runtime_error("Could not format a tag score.");
+            std::cout << key << ':' << std::string_view(score,end-score);
         }
         std::cout << '}';
     };
-    std::cout << "\"tags\":" << std::setprecision(9);
+    std::cout << "\"tags\":";
     if (args.grouped) {
         std::cout << '{';
         bool first=true;
@@ -263,7 +284,8 @@ std::optional<Image> openImage(const fs::path& path) {
 
 class Tagger {
     const Options& args;
-    std::array<std::optional<Session>,2> sessions;
+    using Sessions=std::array<std::optional<Session>,maxWorkers>;
+    Sessions sessions;
     const bool tty=isatty(STDERR_FILENO);
 
     struct TimedPrediction {
@@ -303,8 +325,7 @@ public:
     };
     using Jobs=std::queue<Job>;
 
-    // Each queue owns its futures. Unwinding a failed video waits for its
-    // other frame before the next file can reuse either session.
+    // Destroying the queue waits for outstanding tasks before their sessions are reused.
     void submit(Jobs& pending, const Model& model, Image image, size_t index, size_t total,
                 std::optional<double> timestamp=std::nullopt) {
         if (pending.size()>=args.parallel) throw std::logic_error("No free inference worker.");
@@ -365,9 +386,15 @@ public:
         };
         tag(pixai,clip.primary);
         if (!clip.secondary.empty()) {
+            // The queue inside tag() drains before cleanup, even if a worker throws.
+            struct ReleaseWD {
+                Sessions& sessions;
+                ~ReleaseWD() {
+                    for (auto& session:sessions)
+                        if (session && session->model.family==Family::WD) session.reset();
+                }
+            } release{sessions};
             tag(wd,clip.secondary);
-            for (auto& session:sessions)
-                if (session && session->model.family==Family::WD) session.reset();
         }
         return tags;
     }
@@ -379,7 +406,7 @@ int run(int argc,char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--help") {
         std::cout << "Usage: " << program << " [OPTIONS] FILE_OR_DIRECTORY ...\n"
                   << "  --recursive   Include subdirectories. Default: top level only.\n"
-                  << "  --parallel N  Inference workers for images or video frames (1 or 2, default 1).\n"
+                  << "  --parallel N  Maximum workers (1–" << maxWorkers << ", default 1). Reduced if memory is low.\n"
                   << "  --threshold   Minimum confidence in percent (integer, 0–100, default 50).\n"
                   << "  --categories  Comma-separated categories, e.g. general,character. Default: all.\n"
                   << "                Available:";
@@ -392,6 +419,7 @@ int run(int argc,char** argv) {
         return 0;
     }
     auto args=parse(argc,argv);
+    args.parallel=workerLimit(args.parallel);
     bool jsonl=args.paths.size()>1;
     std::vector<Input> inputs;
     for (const auto& path:args.paths) {

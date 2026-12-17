@@ -20,6 +20,7 @@ struct Resource {
 
 bool hasGPU();
 unsigned computeThreads();
+std::optional<uint64_t> availableBytes();
 uint64_t peakBytes();
 
 struct Image {

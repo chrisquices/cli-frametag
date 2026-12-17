@@ -1,6 +1,7 @@
 // Stand in for media decoding, embedded resources and inference. The production
 // CLI still parses options, applies both thresholds, merges scores and writes JSON.
 #include "inference.hpp"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -10,11 +11,19 @@
 
 namespace frametag {
 static std::promise<void> nextImage;
+static std::atomic<unsigned> liveWD{0};
 
 bool hasGPU() { return false; }
+std::optional<uint64_t> availableBytes() {
+    const char* value=std::getenv("FRAMETAG_TEST_AVAILABLE_MIB");
+    if (!value) return 16ULL*1024*1024*1024;
+    if (std::string_view(value)=="unknown") return std::nullopt;
+    return std::stoull(value)*1024*1024;
+}
 uint64_t peakBytes() { return 0; }
 
 std::optional<Image> readImage(const std::filesystem::path& file) {
+    if (liveWD) throw std::runtime_error("WD session retained after the previous video");
     if (file.extension()==".mp4") return std::nullopt;
     if (file.stem()=="corrupt") throw std::runtime_error("Incomplete image data");
     if (file.stem()=="signal") nextImage.set_value();
@@ -28,8 +37,10 @@ Video readVideo(const std::filesystem::path& file, size_t) {
     clip.primary.push_back({{1,1,{3,0,0,255}},0.25});
     clip.primary.push_back({{1,1,{4,0,0,255}},0.75});
     clip.secondary.push_back({{1,1,{5,0,0,255}},1.25});
-    if (file.stem()=="paired") clip.secondary.push_back({{1,1,{6,0,0,255}},1.75});
+    if (file.stem()=="paired" || file.stem()=="bad-wd")
+        clip.secondary.push_back({{1,1,{6,0,0,255}},1.75});
     if (file.stem()=="bad-frame") clip.primary[0].image.pixels[0]=255;
+    if (file.stem()=="bad-wd") clip.secondary[0].image.pixels[0]=255;
     clip.duration = 2;
     clip.probes = clip.primary.size()+clip.secondary.size();
     return clip;
@@ -53,8 +64,12 @@ Resource::Resource(std::string_view name) {
 Resource::~Resource() = default;
 
 struct Session::Impl {};
-Session::Session(const Model& model, bool) : model(model) {}
-Session::~Session() = default;
+Session::Session(const Model& model, bool) : model(model) {
+    if (model.family==Family::WD) ++liveWD;
+}
+Session::~Session() {
+    if (model.family==Family::WD) --liveWD;
+}
 
 // The first prediction cannot complete until a different session enters the
 // same model. A timeout turns a scheduling regression into a test failure.

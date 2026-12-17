@@ -40,7 +40,7 @@ class FrameTagTests(unittest.TestCase):
         self.assertEqual(tags['sky'], 0.9375)    # WD wins over both PixAI frames.
         self.assertEqual(tags['water'], 0.875)   # PixAI wins on the first.
         self.assertEqual(tags['series'], 0.5)
-        self.assertAlmostEqual(tags['pool'], 0.8)
+        self.assertEqual(tags['pool'], 0.8)
         self.assertNotIn('below_threshold', tags)
         self.assertEqual(list(tags.values()), sorted(tags.values(), reverse=True))
         self.assertEqual(self.invoke('--threshold', '90'), {'sky': 0.9375})
@@ -61,8 +61,10 @@ class FrameTagTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.invoke('--categories', invalid, status=2)
 
-    def run_files(self, *args, status=0, overlap=False):
+    def run_files(self, *args, status=0, overlap=False, memory_mib=None):
         env = {**os.environ, 'FRAMETAG_DEVICE': 'cpu'}
+        if memory_mib is not None:
+            env['FRAMETAG_TEST_AVAILABLE_MIB'] = str(memory_mib)
         if overlap:
             env['FRAMETAG_TEST_OVERLAP'] = '1'
         result = subprocess.run([self.cli, *args], text=True, capture_output=True, env=env, timeout=15)
@@ -70,14 +72,39 @@ class FrameTagTests(unittest.TestCase):
         return [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
     def test_parallel_options(self):
-        for flags in [(), ('0',), ('3',), ('auto',), ('2.0',), ('1', '--parallel', '2')]:
+        for flags in [(), ('',), ('0',), ('-1',), ('6',), ('auto',), ('2.0',), ('--grouped',),
+                      ('1', '--parallel', '2')]:
             with self.subTest(flags=flags):
                 rows, error = self.run_files(self.video, '--parallel', *flags, status=2)
                 self.assertEqual(rows, [])
                 self.assertIn('--parallel', error)
-        default, _ = self.run_files(self.video)
-        self.assertEqual(self.run_files('--parallel', '1', self.video)[0], default)
-        self.assertEqual(self.run_files('--parallel', '2', self.video)[0], default)
+        default, log = self.run_files(self.video)
+        self.assertNotIn('Worker ', log)
+        for count in range(1, 6):
+            with self.subTest(count=count):
+                self.assertEqual(self.run_files('--parallel', str(count), self.video)[0], default)
+
+    def test_parallel_memory_limit(self):
+        paths = [self.video.with_name(f'image-{i}.jpg') for i in range(6)]
+        for path in paths:
+            path.touch()
+        expected, _ = self.run_files(*paths)
+        for memory, count in [(0, 1), (2048, 1), (3072, 1), (5631, 1), (5632, 2), (8192, 3),
+                              (10752, 4), (13312, 5), ('unknown', 1)]:
+            with self.subTest(memory=memory):
+                rows, log = self.run_files('--parallel', '5', *paths, memory_mib=memory)
+                self.assertEqual(rows, expected)
+                if count < 5:
+                    self.assertIn(f'Falling back to {count} worker', log.splitlines()[0])
+                else:
+                    self.assertNotIn('Falling back', log)
+                if count == 1:
+                    self.assertNotIn('Worker ', log)
+                else:
+                    self.assertIn(f'Worker {count} ', log)
+                    self.assertNotIn(f'Worker {count+1} ', log)
+        _, log = self.run_files('--parallel', '2', *paths, memory_mib=16384)
+        self.assertNotIn('Worker 3 ', log)
 
     def test_parallel_sessions_overlap_and_preserve_order(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -94,14 +121,16 @@ class FrameTagTests(unittest.TestCase):
     def test_parallel_errors_are_isolated(self):
         with tempfile.TemporaryDirectory() as folder:
             paths = [Path(folder) / f for f in ('sky.jpg', 'bad-inference.jpg', 'water.jpg',
-                                                'corrupt.jpg', 'sky.jpg', 'bad-frame.mp4', 'water.png')]
+                                                'corrupt.jpg', 'sky.jpg', 'bad-frame.mp4', 'bad-wd.mp4', 'water.png')]
             for path in paths:
                 path.touch()
             expected, _ = self.run_files(*paths, status=1)
-            rows, _ = self.run_files('--parallel', '2', *paths, status=1)
-            self.assertEqual(rows, expected)
-            self.assertIn('0.250000s', rows[5]['error'])
-            self.assertEqual(rows[-1]['tags'], {'water': 1})
+            for count in ('2', '5'):
+                rows, _ = self.run_files('--parallel', count, *paths, status=1)
+                self.assertEqual(rows, expected)
+                self.assertIn('0.250000s', rows[5]['error'])
+                self.assertIn('1.250000s', rows[6]['error'])
+                self.assertEqual(rows[-1]['tags'], {'water': 1})
 
     def test_multiple_files_preserve_order_and_separate_scores(self):
         with tempfile.TemporaryDirectory() as folder:

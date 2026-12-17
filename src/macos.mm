@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <Accelerate/Accelerate.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <sys/mman.h>
@@ -72,6 +73,17 @@ unsigned computeThreads() {
     return cores;
 }
 
+std::optional<uint64_t> availableBytes() {
+    vm_statistics64_data_t stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    auto host = mach_host_self();
+    auto result = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (result != KERN_SUCCESS) return std::nullopt;
+    // Estimate reclaimable RAM. macOS already includes speculative pages in free_count.
+    return (uint64_t{stats.free_count} + stats.inactive_count) * vm_page_size;
+}
+
 uint64_t peakBytes() {
     struct rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
@@ -88,10 +100,19 @@ std::optional<Image> readImage(const std::filesystem::path& file) {
             reinterpret_cast<const UInt8*>(file.c_str()), file.native().size(), false));
         if (!url) throw std::runtime_error("Cannot represent the file path as a local URL.");
         auto source = own(CGImageSourceCreateWithURL(url.get(), nullptr));
-        // Leave videos and multi-frame images to FFmpeg for timed, composited frames.
-        if (!source || CGImageSourceGetCount(source.get()) != 1) return std::nullopt;
+        if (!source) return std::nullopt;
+        const auto count = CGImageSourceGetCount(source.get());
+        if (!count) return std::nullopt;
         auto props = own(CGImageSourceCopyPropertiesAtIndex(source.get(), 0, nullptr));
         NSDictionary* properties = (__bridge NSDictionary*)props.get();
+        if (count > 1) {
+            // Only timed images go to FFmpeg. For documents such as TIFF, tag page zero.
+            NSString* type = (__bridge NSString*)CGImageSourceGetType(source.get());
+            NSArray* animated = @[@"com.compuserve.gif", @"public.png", @"org.webmproject.webp",
+                                  @"public.heics", @"public.avif", @"public.jpeg-xl"];
+            if (!type || [animated containsObject:type] || properties[(__bridge NSString*)kCGImagePropertyHEICSDictionary])
+                return std::nullopt;
+        }
         unsigned long w = [properties[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedLongValue];
         unsigned long h = [properties[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedLongValue];
         if (!w || !h || w > 100000000 / h)

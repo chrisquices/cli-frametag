@@ -45,6 +45,8 @@ For longer videos, FrameTag spreads candidate timestamps across the full timelin
 | Images (Animated) | GIF, APNG, animated WebP |
 | Videos | MP4, MOV, M4V, MKV, WebM, AVI, MPEG-TS |
 
+FrameTag tags the first page of a multi-page TIFF or other non-animated image container.
+
 Video support also depends on the codec. The built-in FFmpeg decoder supports H.264, HEVC (H.265), AV1, VP8, VP9, and ProRes, among others.
 
 ---
@@ -88,7 +90,7 @@ Open a terminal in `dist/` or wherever you copied `frametag`. Pass one or more l
 ./frametag image.jpg --categories character,rating --grouped
 ./frametag "my video.mp4" --parallel 2 > tags.json
 ./frametag first.jpg second.png clip.mp4 > tags.jsonl
-./frametag ./photos --recursive --parallel 2 > photos.jsonl
+./frametag ./photos --recursive --parallel 5 > photos.jsonl
 ```
 
 ### Parameters
@@ -97,7 +99,7 @@ Open a terminal in `dist/` or wherever you copied `frametag`. Pass one or more l
 | --- | --- |
 | `PATH ...` | Files or folders in the order you want to process them. Quote paths containing spaces. |
 | `--recursive` | Include subfolders. The default scans only the top level. |
-| `--parallel N` | Run 1 or 2 independent inference workers. Defaults to 1. |
+| `--parallel N` | Run up to `N` inference workers. Requires an integer from 1 to 5. Defaults to 1 when omitted. |
 | `--threshold N` | Minimum confidence as a whole percentage from 0 to 100. Defaults to 50. WD uses the higher of 80 and this value. |
 | `--categories LIST` | Include only the listed categories, separated by commas. Defaults to all six. |
 | `--grouped` | Group tags by category. The default JSON is flat. |
@@ -107,9 +109,11 @@ Categories follow PixAI's order of `general`, `character`, `copyright`, `style`,
 
 ### Device
 
-Each worker processes one image or frame at a time and reuses its model session. FrameTag decodes the next image while the current one is being tagged, even with one worker. With `--parallel 2`, two workers can tag consecutive images or distinct frames from the same video. Results stay in input order.
+Each worker processes one image or frame at a time and reuses its model session. FrameTag decodes the next image while the current one is being tagged, even with one worker. With `--parallel N`, up to `N` workers can tag consecutive images or distinct frames from the same video. Results stay in input order.
 
-Two workers use more memory. Speed depends on available CPU and GPU capacity. A single still image uses one worker either way.
+At startup, FrameTag estimates available RAM and budgets 2.5 GiB per worker plus 0.5 GiB of headroom. If necessary, it reduces the worker count to a minimum of one and reports the change on `stderr`. With 3 GiB available, `--parallel 5` uses one worker.
+
+Actual memory use and speed depend on the media and hardware. A single still image always uses one worker.
 
 FrameTag uses Metal when available. To run on the CPU alone, set `FRAMETAG_DEVICE` for that command.
 
