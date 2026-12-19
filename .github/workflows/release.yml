@@ -21,15 +21,40 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check out cli-lint
+      - &checkout-cli-lint
+        name: Check out cli-lint
         uses: actions/checkout@v7
         with:
           repository: chrisquices/cli-lint
           ref: main
           path: .build/cli-lint
           persist-credentials: false
-      - name: Run cli-lint
-        run: python3 .build/cli-lint/rules/packaging/require-standard-macos-packager.py .
+      - name: Require .gitignore to exclude .build/
+        run: python3 .build/cli-lint/rules/structure/require-ignored-build-directory.py .
+
+      - name: Require .gitignore to exclude dist/
+        run: python3 .build/cli-lint/rules/structure/require-ignored-dist-directory.py .
+
+      - name: Require a nonempty src/ directory
+        run: python3 .build/cli-lint/rules/structure/require-src-directory.py .
+
+      - name: Require a nonempty src/img/ directory
+        run: python3 .build/cli-lint/rules/structure/require-img-directory.py .
+
+      - name: Require a nonempty tests/ directory
+        run: python3 .build/cli-lint/rules/structure/require-tests-directory.py .
+
+      - name: Require a nonempty tools/ directory
+        run: python3 .build/cli-lint/rules/structure/require-tools-directory.py .
+
+      - name: Require the project logo at src/img/logo.svg
+        run: python3 .build/cli-lint/rules/structure/require-logo-file.py .
+
+      - name: Reject tracked files under .build/
+        run: python3 .build/cli-lint/rules/structure/ban-tracked-build-directory.py .
+
+      - name: Reject tracked files under dist/
+        run: python3 .build/cli-lint/rules/structure/ban-tracked-dist-directory.py .
 
   release:
     needs: lint
@@ -74,6 +99,76 @@ jobs:
         run: |
           .build/venv/bin/python tools/fetch_fp16.py
           .build/venv/bin/python tools/build.py
+
+      - *checkout-cli-lint
+      - name: Check signed executable size
+        run: python .build/cli-lint/rules/binary/max-size.py .
+
+      - name: Check Apple silicon support
+        run: python .build/cli-lint/rules/binary/require-arm64.py .
+
+      - name: Verify code signatures on all architectures
+        run: python .build/cli-lint/rules/binary/require-valid-signature.py .
+
+      - name: Check direct library dependencies
+        run: python .build/cli-lint/rules/binary/ban-external-dependencies.py .
+
+      - name: Reject external runtime search paths
+        run: python .build/cli-lint/rules/binary/ban-external-rpaths.py .
+
+      - name: Reject embedded dynamic loader environment commands
+        run: python .build/cli-lint/rules/binary/ban-dyld-environment.py .
+
+      - name: Require macOS on every architecture
+        run: python .build/cli-lint/rules/binary/require-macos-platform.py .
+
+      - name: Require position-independent executables
+        run: python .build/cli-lint/rules/binary/require-pie.py .
+
+      - name: Reject executable stacks
+        run: python .build/cli-lint/rules/binary/ban-executable-stack.py .
+
+      - name: Reject writable executable segments
+        run: python .build/cli-lint/rules/binary/ban-writable-executable-segments.py .
+
+      - name: Check help output
+        run: python .build/cli-lint/rules/behavior/require-help.py .
+
+      - name: Check the Usage section
+        run: python .build/cli-lint/rules/behavior/require-usage-section.py .
+
+      - name: Check the Options section
+        run: python .build/cli-lint/rules/behavior/require-options-section.py .
+
+      - name: Check the Examples section
+        run: python .build/cli-lint/rules/behavior/require-examples-section.py .
+
+      - name: Check both help flags are documented under Options
+        run: python .build/cli-lint/rules/behavior/require-documented-help-option.py .
+
+      - name: Check redirected help for ANSI escapes
+        run: python .build/cli-lint/rules/behavior/ban-ansi-in-redirected-help.py .
+
+      - name: Require empty stderr for --help
+        run: python .build/cli-lint/rules/behavior/require-clean-stderr-on-help.py .
+
+      - name: Check short help output
+        run: python .build/cli-lint/rules/behavior/require-short-help.py .
+
+      - name: Compare short and long help output
+        run: python .build/cli-lint/rules/behavior/require-matching-help.py .
+
+      - name: Check help from a standalone copy
+        run: python .build/cli-lint/rules/behavior/require-standalone-help.py .
+
+      - name: Require exit code 2 for unknown options
+        run: python .build/cli-lint/rules/behavior/require-standard-unknown-option-exit-code.py .
+
+      - name: Check exact unknown option diagnostics
+        run: python .build/cli-lint/rules/behavior/require-standard-unknown-option-error.py .
+
+      - name: Require empty stdout for unknown options
+        run: python .build/cli-lint/rules/behavior/require-clean-stdout-on-error.py .
 
       - name: Test video decoding and both embedded models
         run: .build/venv/bin/python tests/test_video.py

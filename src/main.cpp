@@ -73,6 +73,10 @@ int integer(std::string_view text, const char* error) {
     return value;
 }
 
+struct UnknownOption : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 Options parse(int argc, char** argv) {
     Options args;
     bool positional=false, setThreshold=false, setParallel=false;
@@ -100,7 +104,7 @@ Options parse(int argc, char** argv) {
         } else if (!positional && arg=="--grouped") {
             args.grouped=true;
         } else if (!positional && arg.starts_with("-")) {
-            throw std::invalid_argument("Unknown option "+std::string(arg)+". Use --help to list options.");
+            throw UnknownOption("Unknown option '"+std::string(arg)+"'. Run --help for usage.");
         } else {
             if (arg.empty()) throw std::invalid_argument("File and directory paths cannot be empty.");
             args.paths.emplace_back(arg);
@@ -403,15 +407,21 @@ public:
 int run(int argc,char** argv) {
     auto start=Clock::now();
     const auto program=fs::path(argv[0]).filename().string();
-    if (argc==2 && std::string_view(argv[1])=="--help") {
-        std::cout << "Usage: " << program << " [OPTIONS] FILE_OR_DIRECTORY ...\n"
-                  << "  --recursive   Include subdirectories. Default: top level only.\n"
-                  << "  --parallel N  Maximum workers (1–" << maxWorkers << ", default 1). Reduced if memory is low.\n"
-                  << "  --threshold   Minimum confidence in percent (integer, 0–100, default 50).\n"
-                  << "  --categories  Comma-separated categories, e.g. general,character. Default: all.\n"
-                  << "                Available:";
+    if (argc==2 && (std::string_view(argv[1])=="--help" || std::string_view(argv[1])=="-h")) {
+        std::cout << "Usage: " << program << " [OPTIONS] FILE_OR_DIRECTORY ...\n\n"
+                  << "Options:\n"
+                  << "  -h, --help         Show usage and exit.\n"
+                  << "  --recursive        Include subdirectories. Default: top level only.\n"
+                  << "  --parallel N       Maximum workers (1–" << maxWorkers << ", default 1). Reduced if memory is low.\n"
+                  << "  --threshold N      Minimum confidence in percent (integer, 0–100, default 50).\n"
+                  << "  --categories LIST  Comma-separated categories. Default: all.\n"
+                  << "                     Available:";
         for (auto name:categoryNames) std::cout << ' ' << name;
-        std::cout << "\n  --grouped     Group tags by category in the order above. Default: flat.\n"
+        std::cout << "\n  --grouped          Group tags by category in the order above. Default: flat.\n\n"
+                  << "Examples:\n"
+                  << "  " << program << " image.jpg --categories general,character\n"
+                  << "  " << program << " ./photos --recursive --parallel 2\n\n"
+                  << "Notes:\n"
                   << "Images use PixAI. Videos and animations also use WD at a minimum of 80%.\n"
                   << "Uses Metal when available. Set FRAMETAG_DEVICE=cpu for CPU only.\n"
                   << "One file returns JSON. Multiple paths or directories return JSON Lines with file paths.\n"
@@ -515,6 +525,7 @@ int run(int argc,char** argv) {
 
 int main(int argc,char** argv) {
     try { return run(argc,argv); }
+    catch (const UnknownOption& ex) { std::cerr << "Error: " << ex.what() << '\n'; return 2; }
     catch (const std::invalid_argument& ex) { std::cerr << "frametag: " << ex.what() << '\n'; return 2; }
     catch (const std::exception& ex) { std::cerr << "frametag: " << ex.what() << '\n'; return 1; }
 }

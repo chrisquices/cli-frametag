@@ -103,7 +103,7 @@ Open a terminal in `dist/` or wherever you copied `frametag`. Pass one or more l
 | `--threshold N` | Minimum confidence as a whole percentage from 0 to 100. Defaults to 50. WD uses the higher of 80 and this value. |
 | `--categories LIST` | Include only the listed categories, separated by commas. Defaults to all six. |
 | `--grouped` | Group tags by category. The default JSON is flat. |
-| `--help` | Show usage and exit. |
+| `-h`, `--help` | Show usage and exit. |
 
 Categories follow PixAI's order of `general`, `character`, `copyright`, `style`, `meta`, and `rating`. The `style` category contains artist names. Both models use `rating:g` (general), `rating:s` (sensitive), `rating:q` (questionable), and `rating:e` (explicit).
 
