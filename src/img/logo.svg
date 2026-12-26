@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="112" viewBox="0 0 160 112" role="img" aria-labelledby="title">
+  <title id="title">FrameTag</title>
+  <path fill="#8B5CF6" fill-rule="evenodd" d="
+    M20 0H104
+    C108 0 112 1.5 115 4.5L155.5 45
+    C158.5 48 160 52 160 56
+    S158.5 64 155.5 67L115 107.5
+    C112 110.5 108 112 104 112H20
+    A20 20 0 0 1 0 92V20A20 20 0 0 1 20 0Z
+
+    M45 31
+    C45 26.4 50 23.5 54 25.8L97.5 50.8
+    C101.5 53.1 101.5 58.9 97.5 61.2L54 86.2
+    C50 88.5 45 85.6 45 81Z
+
+    M140 56A9 9 0 1 1 122 56A9 9 0 1 1 140 56Z
+  "/>
+</svg>

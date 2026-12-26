@@ -1,0 +1,6 @@
+numpy==2.5.5
+onnx==1.23.2
+meson==1.9.1
+ninja==1.13.0
+PyYAML==6.0.3
+nlohmann_json==3.12.0
