@@ -1,0 +1,4 @@
+c5157c2037e71022a04e4a217af77400183dac34b7da1587727f3e089c087123  src/models/pixai-tagger-v1.0/fp16/model.onnx
+0d34f2078016798808dc066dc206b18fb6ce7622f64241002ecd24172a4da068  src/models/pixai-tagger-v1.0/tags.json
+d3b518d52e85181f46a8f5dec7da5f7268cefe1342d70dfcf4aefbe236dc7cb9  src/models/wd-eva02-large-tagger-v3/fp16/model.onnx
+298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217  src/models/wd-eva02-large-tagger-v3/selected_tags.csv
